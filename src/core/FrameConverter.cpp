@@ -40,6 +40,11 @@ const uint8_t* FrameConverter::Convert(AVFrame* frame) {
         FreeBuffer();
         m_bufferSize = needed;
         m_buffer = static_cast<uint8_t*>(av_malloc(m_bufferSize + ConvertedFrame::kSwsPadding));
+        if (!m_buffer) {
+            LOG_ERROR("FrameConverter: failed to allocate %d-byte output buffer", needed);
+            m_bufferSize = 0;
+            return nullptr;
+        }
     }
 
     ScaleInto(frame, m_buffer);
