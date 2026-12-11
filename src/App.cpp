@@ -973,7 +973,8 @@ void App::OpenFile(const std::string& rawPath) {
     // reset so stale peaks from the previously-open file don't show up if
     // the user enables the waveform later (we Start it then).
     if (m_showWaveform) {
-        m_waveform.Start(path, m_player.GetDuration());
+        m_waveform.Start(path, m_player.GetDuration(),
+                         m_player.GetActiveAudioStreamIndex());
     } else {
         m_waveform.Reset();
     }
@@ -1061,7 +1062,8 @@ void App::ResetSettings() {
     m_showWaveform = true;
     if (m_player.HasMedia() && m_player.HasAudio() &&
         m_waveform.GetFilledBuckets() == 0 && !m_waveform.IsRunning()) {
-        m_waveform.Start(m_currentFilePath, m_player.GetDuration());
+        m_waveform.Start(m_currentFilePath, m_player.GetDuration(),
+                         m_player.GetActiveAudioStreamIndex());
     }
     m_showTooltips = true;
     m_flashStatusOverlay = true;
@@ -1101,7 +1103,17 @@ void App::SubtitleSizeControl(const char* idSuffix) {
 }
 
 void App::SelectAudioTrack(int streamIndex) {
+    int before = m_player.GetActiveAudioStreamIndex();
     m_player.SetAudioTrack(streamIndex);
+    int active = m_player.GetActiveAudioStreamIndex();
+    if (active == before) return;
+
+    // The waveform shows the active track: rescan it, or when the overlay is
+    // hidden drop the old track's peaks so enabling it later starts a scan.
+    if (m_showWaveform)
+        m_waveform.Start(m_currentFilePath, m_player.GetDuration(), active);
+    else
+        m_waveform.Reset();
 }
 
 void App::SelectSubtitleTrack(int index) {
@@ -2359,7 +2371,8 @@ void App::Render() {
                     m_player.HasMedia() && m_player.HasAudio() &&
                     m_waveform.GetFilledBuckets() == 0 &&
                     !m_waveform.IsRunning()) {
-                    m_waveform.Start(m_currentFilePath, m_player.GetDuration());
+                    m_waveform.Start(m_currentFilePath, m_player.GetDuration(),
+                                     m_player.GetActiveAudioStreamIndex());
                 }
             }
             TooltipFor("Overlay the audio waveform on the timeline.");

@@ -30,8 +30,10 @@ public:
     WaveformExtractor(const WaveformExtractor&) = delete;
     WaveformExtractor& operator=(const WaveformExtractor&) = delete;
 
-    // Begin scanning. Replaces any in-progress scan.
-    void Start(const std::string& path, double durationSec);
+    // Begin scanning the given audio stream (the player's active track).
+    // Replaces any in-progress scan. A negative or non-audio index falls back
+    // to the file's default audio stream.
+    void Start(const std::string& path, double durationSec, int audioStreamIndex);
 
     // Stop the worker (joins). Idempotent.
     void Stop();
@@ -47,7 +49,7 @@ public:
     bool IsRunning() const { return m_running.load(std::memory_order_relaxed); }
 
 private:
-    void Worker(std::string path, double durationSec);
+    void Worker(std::string path, double durationSec, int audioStreamIndex);
 
     std::thread m_thread;
     std::atomic<bool> m_running{false};

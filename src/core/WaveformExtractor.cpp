@@ -14,7 +14,8 @@ WaveformExtractor::~WaveformExtractor() {
     Stop();
 }
 
-void WaveformExtractor::Start(const std::string& path, double durationSec) {
+void WaveformExtractor::Start(const std::string& path, double durationSec,
+                              int audioStreamIndex) {
     Stop();
     std::fill(m_peaks.begin(), m_peaks.end(), 0.0f);
     m_filledBuckets.store(0, std::memory_order_release);
@@ -22,7 +23,8 @@ void WaveformExtractor::Start(const std::string& path, double durationSec) {
 
     m_stop.store(false, std::memory_order_relaxed);
     m_running.store(true, std::memory_order_relaxed);
-    m_thread = std::thread(&WaveformExtractor::Worker, this, path, durationSec);
+    m_thread = std::thread(&WaveformExtractor::Worker, this, path, durationSec,
+                           audioStreamIndex);
 }
 
 void WaveformExtractor::Stop() {
@@ -37,7 +39,8 @@ void WaveformExtractor::Reset() {
     m_filledBuckets.store(0, std::memory_order_release);
 }
 
-void WaveformExtractor::Worker(std::string path, double durationSec) {
+void WaveformExtractor::Worker(std::string path, double durationSec,
+                               int audioStreamIndex) {
     PROFILE_THREAD("Waveform Scan");
     PROFILE_SCOPE();
     Profiler::ScopedSection section(Profiler::kSectionJobs, "Waveform scan");
@@ -47,6 +50,9 @@ void WaveformExtractor::Worker(std::string path, double durationSec) {
         m_running.store(false, std::memory_order_relaxed);
         return;
     }
+    // Follow the player's active track; SetAudioStreamIndex ignores an
+    // invalid index, leaving the demuxer's default pick in place.
+    demux.SetAudioStreamIndex(audioStreamIndex);
     int audioIdx = demux.GetAudioStreamIndex();
     if (audioIdx < 0) {
         m_running.store(false, std::memory_order_relaxed);
