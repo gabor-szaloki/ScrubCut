@@ -59,6 +59,13 @@ void Exporter::Cancel() {
         m_thread.join();
 }
 
+bool Exporter::IsSameFile(const std::string& a, const std::string& b) {
+    std::error_code ec;
+    bool same = std::filesystem::equivalent(std::filesystem::u8path(a),
+                                            std::filesystem::u8path(b), ec);
+    return !ec && same;  // ec when either doesn't exist → not the same file
+}
+
 bool Exporter::EnsureTonemap() {
     if (m_tonemap.IsReady())
         return true;
@@ -88,6 +95,15 @@ void Exporter::ExportThread() {
     auto recordOutput = [&](const std::string& outPath) {
         std::lock_guard<std::mutex> lock(m_outputPathsMutex);
         m_outputPaths.push_back(outPath);
+    };
+    // Writing over the file we're reading from corrupts it. The dialog blocks
+    // this up front; this also covers paths it can't predict (MKV fallback).
+    auto refuseSourceOverwrite = [&](const std::string& outPath) {
+        if (!IsSameFile(outPath, m_inputPath)) return false;
+        m_progress.SetError("Output would overwrite the source video: " + outPath +
+                            "\nChoose a different name or folder.");
+        finish();
+        return true;
     };
     // The export folder may be a typed-in custom path that doesn't exist yet.
     std::filesystem::path outDir = std::filesystem::u8path(m_settings.outputPath).parent_path();
@@ -130,12 +146,14 @@ void Exporter::ExportThread() {
             // of seg.mode (the UI locks the toggle, but old segments may
             // still carry mode==GIF; treat them as SourceFormat anyway).
             outPath = BuildOutputPath(m_settings.outputPath, seg.name, i, ".gif");
+            if (refuseSourceOverwrite(outPath)) return;
             LOG_INFO("Exporting segment %d/%d (GIF, source params) -> %s",
                      itemsDone + 1, totalItems, outPath.c_str());
             // 0/0.0 = "match source W/FPS" — see ExportSegmentGIF.
             ok = ExportSegmentGIF(m_inputPath, seg, outPath, 0, 0.0);
         } else if (seg.mode == ExportMode::SourceFormat) {
             outPath = BuildOutputPath(m_settings.outputPath, seg.name, i, sourceFormatExt);
+            if (refuseSourceOverwrite(outPath)) return;
             LOG_INFO("Exporting segment %d/%d (stream copy) -> %s",
                      itemsDone + 1, totalItems, outPath.c_str());
             ok = ExportSegmentStreamCopy(m_inputPath, seg, outPath);
@@ -150,10 +168,12 @@ void Exporter::ExportThread() {
                 m_progress.currentItem = itemsDone + 1;
                 m_progress.running = true;
                 outPath = BuildOutputPath(m_settings.outputPath, seg.name, i, srcExt);
+                if (refuseSourceOverwrite(outPath)) return;
                 ok = ExportSegmentStreamCopy(m_inputPath, seg, outPath);
             }
         } else {
             outPath = BuildOutputPath(m_settings.outputPath, seg.name, i, ".gif");
+            if (refuseSourceOverwrite(outPath)) return;
             LOG_INFO("Exporting segment %d/%d (GIF) -> %s",
                      itemsDone + 1, totalItems, outPath.c_str());
             ok = ExportSegmentGIF(m_inputPath, seg, outPath,
@@ -175,6 +195,7 @@ void Exporter::ExportThread() {
         m_progress.currentItem = itemsDone + 1;
         const auto& f = m_settings.frames[i];
         std::string outPath = BuildOutputPath(m_settings.outputPath, f.name, i, ".png");
+        if (refuseSourceOverwrite(outPath)) return;
         LOG_INFO("Exporting frame %d/%d (PNG) -> %s",
                  itemsDone + 1, totalItems, outPath.c_str());
         bool ok = ExportFramePNG(m_inputPath, f, outPath);

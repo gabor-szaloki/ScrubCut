@@ -76,6 +76,11 @@ public:
         return m_outputPaths;
     }
 
+    // True if the two UTF-8 paths name the same existing file (case, ./..,
+    // links all resolved by the OS). Used to refuse exports that would write
+    // over the source video while it's being read.
+    static bool IsSameFile(const std::string& a, const std::string& b);
+
 private:
     void ExportThread();
 

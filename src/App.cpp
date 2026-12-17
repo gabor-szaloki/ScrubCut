@@ -4202,7 +4202,14 @@ void App::Render() {
                                                       : (prefix + nm + ext);
                     bool exists = !nm.empty() &&
                                   std::filesystem::exists(std::filesystem::path(m_exportDir) / filename);
-                    if (exists)
+                    bool isSource = exists &&
+                        Exporter::IsSameFile((std::filesystem::u8path(m_exportDir) /
+                                              std::filesystem::u8path(filename)).u8string(),
+                                             m_currentFilePath);
+                    if (isSource)
+                        ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f),
+                                           "%s  (source video)", filename.c_str());
+                    else if (exists)
                         ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.3f, 1.0f),
                                            "%s  (already exists)", filename.c_str());
                     else
@@ -4250,13 +4257,24 @@ void App::Render() {
             // Validate: check for empty names and any checked
             bool anyChecked = false;
             bool hasEmptyName = false;
+            bool overwritesSource = false;
+            const std::string exportPrefix = m_exportUseBaseName
+                ? std::string(m_exportName) + m_exportDelimiter : std::string();
             for (const Row& row : rows) {
                 if (!isChecked(row)) continue;
                 anyChecked = true;
-                if (nameForRow(row).empty()) hasEmptyName = true;
+                const std::string& nm = nameForRow(row);
+                if (nm.empty()) { hasEmptyName = true; continue; }
+                std::filesystem::path out = std::filesystem::u8path(m_exportDir) /
+                    std::filesystem::u8path(exportPrefix + nm + extForRow(row));
+                if (Exporter::IsSameFile(out.u8string(), m_currentFilePath))
+                    overwritesSource = true;
             }
             if (hasEmptyName)
                 ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "All marks must have a name.");
+            if (overwritesSource)
+                ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f),
+                                   "An output file would overwrite the source video.");
 
             auto triggerExport = [&]() {
                 // WYSIWYG: HDR re-encode exports use the operator the user is
@@ -4298,7 +4316,7 @@ void App::Render() {
                     m_showOverwriteConfirm = true;
             };
 
-            bool canExport = anyChecked && !hasEmptyName;
+            bool canExport = anyChecked && !hasEmptyName && !overwritesSource;
             if (!canExport) ImGui::BeginDisabled();
             float expBtnWidth = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.7f;
             if (ImGui::Button("Export", ImVec2(expBtnWidth, 0))) triggerExport();
