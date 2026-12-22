@@ -1,6 +1,7 @@
 #include "core/WaveformExtractor.h"
 #include "core/Demuxer.h"
 #include "core/AudioDecoder.h"
+#include "core/AudioResampler.h"
 #include "util/Log.h"
 #include "util/Profiler.h"
 
@@ -73,15 +74,11 @@ void WaveformExtractor::Worker(std::string path, double durationSec,
     AVChannelLayout monoLayout;
     av_channel_layout_default(&monoLayout, 1);
 
-    SwrContext* swr = nullptr;
-    int ret = swr_alloc_set_opts2(&swr,
-        &monoLayout, AV_SAMPLE_FMT_FLT, par->sample_rate,
-        &par->ch_layout, static_cast<AVSampleFormat>(par->format), par->sample_rate,
-        0, nullptr);
-    if (ret < 0 || !swr || swr_init(swr) < 0) {
-        if (swr) swr_free(&swr);
-        av_channel_layout_uninit(&monoLayout);
-        LOG_WARN("Waveform: swr init failed");
+    AudioResampler resampler;
+    bool resamplerOk = resampler.Open(monoLayout, AV_SAMPLE_FMT_FLT, par->sample_rate);
+    av_channel_layout_uninit(&monoLayout);
+    if (!resamplerOk) {
+        LOG_WARN("Waveform: resampler setup failed");
         m_running.store(false, std::memory_order_relaxed);
         return;
     }
@@ -127,12 +124,11 @@ void WaveformExtractor::Worker(std::string path, double durationSec,
                 ? frame->pts * av_q2d(atb)
                 : 0.0;
 
-            int outSamples = frame->nb_samples;
+            if (!resampler.Prepare(frame)) { av_frame_unref(frame); continue; }
+            int outSamples = resampler.GetOutSamples(frame);
             if (static_cast<int>(monoBuf.size()) < outSamples) monoBuf.resize(outSamples);
             uint8_t* outPtrs[1] = { reinterpret_cast<uint8_t*>(monoBuf.data()) };
-            int converted = swr_convert(swr, outPtrs, outSamples,
-                                        const_cast<const uint8_t**>(frame->extended_data),
-                                        frame->nb_samples);
+            int converted = resampler.Convert(outPtrs, outSamples, frame);
             if (converted <= 0) { av_frame_unref(frame); continue; }
 
             double dtPerSample = 1.0 / par->sample_rate;
@@ -165,12 +161,11 @@ void WaveformExtractor::Worker(std::string path, double durationSec,
             double frameStart = (frame->pts != AV_NOPTS_VALUE)
                 ? frame->pts * av_q2d(atb)
                 : 0.0;
-            int outSamples = frame->nb_samples;
+            if (!resampler.Prepare(frame)) { av_frame_unref(frame); continue; }
+            int outSamples = resampler.GetOutSamples(frame);
             if (static_cast<int>(monoBuf.size()) < outSamples) monoBuf.resize(outSamples);
             uint8_t* outPtrs[1] = { reinterpret_cast<uint8_t*>(monoBuf.data()) };
-            int converted = swr_convert(swr, outPtrs, outSamples,
-                                        const_cast<const uint8_t**>(frame->extended_data),
-                                        frame->nb_samples);
+            int converted = resampler.Convert(outPtrs, outSamples, frame);
             if (converted <= 0) { av_frame_unref(frame); continue; }
             double dtPerSample = 1.0 / par->sample_rate;
             for (int i = 0; i < converted; i++) {
@@ -201,8 +196,6 @@ void WaveformExtractor::Worker(std::string path, double durationSec,
 
     av_frame_free(&frame);
     av_packet_free(&pkt);
-    swr_free(&swr);
-    av_channel_layout_uninit(&monoLayout);
 
     m_running.store(false, std::memory_order_relaxed);
 }

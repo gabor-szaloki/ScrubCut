@@ -3,6 +3,7 @@
 #include "core/Demuxer.h"
 #include "core/VideoDecoder.h"
 #include "core/AudioDecoder.h"
+#include "core/AudioResampler.h"
 #include "core/AudioOutput.h"
 #include "core/FrameConverter.h"
 #include "core/Clock.h"
@@ -354,7 +355,6 @@ private:
     bool m_muted = false;
 
     // Resampler for audio
-    SwrContext* m_swrCtx = nullptr;
+    AudioResampler m_audioResampler;
     void SetupResampler();
-    void CloseResampler();
 };

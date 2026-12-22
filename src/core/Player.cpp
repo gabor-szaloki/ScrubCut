@@ -283,7 +283,7 @@ void Player::Close() {
 
     StopPipelineThreads();
     m_frameCache.Clear();
-    CloseResampler();
+    m_audioResampler.Close();
 
     m_audioOutput.Close();
     m_audioDecoder.Close();
@@ -2007,9 +2007,9 @@ void Player::AudioDecodeThread() {
             if (frame->pts != AV_NOPTS_VALUE)
                 ptsSec = static_cast<double>(frame->pts) * av_q2d(m_demuxer.GetAudioTimeBase());
 
-            if (m_swrCtx) {
+            if (m_audioResampler.Prepare(frame)) {
                 PROFILE_SCOPE_N("AudioResampleWrite");
-                int outSamples = swr_get_out_samples(m_swrCtx, frame->nb_samples);
+                int outSamples = m_audioResampler.GetOutSamples(frame);
                 int outBytes = outSamples * m_audioOutput.GetChannels() * 2;
                 if (outBytes > outBufSize) {
                     av_free(outBuf);
@@ -2018,9 +2018,7 @@ void Player::AudioDecodeThread() {
                 }
 
                 uint8_t* outPtrs[1] = { outBuf };
-                int converted = swr_convert(m_swrCtx, outPtrs, outSamples,
-                                             const_cast<const uint8_t**>(frame->data),
-                                             frame->nb_samples);
+                int converted = m_audioResampler.Convert(outPtrs, outSamples, frame);
                 if (converted > 0) {
                     int bytesPerSample = m_audioOutput.GetChannels() * 2;
                     int size = converted * bytesPerSample;
@@ -2094,31 +2092,12 @@ bool Player::TickPipelineOneFrame(int timeoutMs) {
 }
 
 void Player::SetupResampler() {
-    CloseResampler();
-
+    // Output matches what AudioOutput was opened with; frames that deviate
+    // from it mid-stream are converted back to it.
     AVCodecParameters* par = m_demuxer.GetAudioCodecParams();
-    if (!par) return;
-
-    int ret = swr_alloc_set_opts2(&m_swrCtx,
-        &par->ch_layout, AV_SAMPLE_FMT_S16, par->sample_rate,
-        &par->ch_layout, static_cast<AVSampleFormat>(par->format), par->sample_rate,
-        0, nullptr);
-
-    if (ret < 0 || !m_swrCtx) {
-        LOG_ERROR("swr_alloc_set_opts2 failed");
+    if (!par) {
+        m_audioResampler.Close();
         return;
     }
-
-    ret = swr_init(m_swrCtx);
-    if (ret < 0) {
-        LOG_ERROR("swr_init failed: %s", ff::ErrorString(ret).c_str());
-        CloseResampler();
-    }
-}
-
-void Player::CloseResampler() {
-    if (m_swrCtx) {
-        swr_free(&m_swrCtx);
-        m_swrCtx = nullptr;
-    }
+    m_audioResampler.Open(par->ch_layout, AV_SAMPLE_FMT_S16, par->sample_rate);
 }
