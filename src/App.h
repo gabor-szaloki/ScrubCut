@@ -36,6 +36,13 @@ public:
 
 private:
     void ProcessEvents();
+    // Play / pause / seek from a keyboard's media keys. Returns true if `key`
+    // was one. On macOS the events are synthesized by util/MacMediaKeys.
+    bool HandleMediaKey(const SDL_KeyboardEvent& key);
+#ifdef __APPLE__
+    // Mirror playback state to the system so it routes media keys to us.
+    void UpdateNowPlaying();
+#endif
     // One frame iteration: fetch the due video frame + draw the UI. Called
     // per Run() loop and from ResizeEventWatch during a live resize —
     // `duringLiveResize` tags the latter so Render can anchor its

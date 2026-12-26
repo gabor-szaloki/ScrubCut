@@ -53,6 +53,8 @@ public:
     void EmitProfilerPlots();
 
     bool IsPlaying() const { return m_playing.load(std::memory_order_relaxed); }
+    // True while a seek is in flight that will resume playback when it lands.
+    bool WillResumeAfterSeek() const { return m_wantsToPlay.load(std::memory_order_relaxed); }
     bool IsSeekBusy() const { return m_seekBusy.load(std::memory_order_relaxed); }
     bool HasMedia() const { return m_hasMedia; }
     bool HasAudio() const { return m_hasAudio; }

@@ -51,6 +51,7 @@ extern "C" HRESULT WINAPI DwmSetWindowAttribute(HWND hwnd, DWORD dwAttribute,
 
 #ifdef __APPLE__
 #include "util/MacFullscreen.h"
+#include "util/MacMediaKeys.h"
 #include "util/MacReveal.h"
 #endif
 
@@ -611,6 +612,10 @@ bool App::Init() {
     // Redraw from inside the OS modal resize loop — see ResizeEventWatch.
     SDL_AddEventWatch(&App::ResizeEventWatch, this);
 
+#ifdef __APPLE__
+    MacMediaKeysInit();
+#endif
+
     m_startupInitDoneNS = SDL_GetTicksNS();
     LOG_INFO("ScrubCut initialized");
     m_running = true;
@@ -633,6 +638,9 @@ void App::Run() {
         m_player.PollSeekComplete();
         m_player.EmitProfilerPlots();
         m_updateChecker.Poll();
+#ifdef __APPLE__
+        UpdateNowPlaying();
+#endif
 
         // While HDR output is active, poll the OS HDR state every frame so
         // the UI tracks the SDR-brightness slider live (cached DXGI reads,
@@ -794,6 +802,9 @@ bool SDLCALL App::ResizeEventWatch(void* userdata, SDL_Event* event) {
 }
 
 void App::Shutdown() {
+#ifdef __APPLE__
+    MacMediaKeysShutdown();
+#endif
     SDL_RemoveEventWatch(&App::ResizeEventWatch, this);
 
     // If closing while in fullscreen, revert floating-panel ImGui positions
@@ -1588,6 +1599,59 @@ void App::AutoSaveMarks() {
         SaveCurrentFileToRecents();
 }
 
+bool App::HandleMediaKey(const SDL_KeyboardEvent& key) {
+    // Holding a seek key repeats like the arrows do; play / pause must not.
+    enum class Action { Toggle, Play, Pause, Forward, Back } action;
+    switch (key.key) {
+    case SDLK_MEDIA_PLAY_PAUSE:     action = Action::Toggle;  break;
+    case SDLK_MEDIA_PLAY:           action = Action::Play;    break;
+    case SDLK_MEDIA_PAUSE:
+    case SDLK_MEDIA_STOP:           action = Action::Pause;   break;
+    // Most keyboards' fast-forward / rewind keys report as next / previous track.
+    case SDLK_MEDIA_FAST_FORWARD:
+    case SDLK_MEDIA_NEXT_TRACK:     action = Action::Forward; break;
+    case SDLK_MEDIA_REWIND:
+    case SDLK_MEDIA_PREVIOUS_TRACK: action = Action::Back;    break;
+    default: return false;
+    }
+    if (!m_player.HasMedia()) return true;
+
+    switch (action) {
+    case Action::Toggle:
+        if (!key.repeat) TogglePlayPauseWithFlash();
+        break;
+    case Action::Play:
+        if (!key.repeat && !m_player.IsPlaying() && !m_player.WillResumeAfterSeek())
+            TogglePlayPauseWithFlash();
+        break;
+    case Action::Pause:
+        if (!key.repeat && m_player.IsPlaying()) TogglePlayPauseWithFlash();
+        break;
+    case Action::Forward: SeekRelativeWithFlash(5.0);  break;
+    case Action::Back:    SeekRelativeWithFlash(-5.0); break;
+    }
+    return true;
+}
+
+#ifdef __APPLE__
+void App::UpdateNowPlaying() {
+    MacNowPlaying state;
+    state.hasMedia = m_player.HasMedia();
+    if (state.hasMedia) {
+        // A seek during playback stops the player briefly; don't report that as
+        // a pause.
+        state.playing = m_player.IsPlaying() || m_player.WillResumeAfterSeek();
+        const size_t slash = m_currentFilePath.find_last_of('/');
+        state.title = slash == std::string::npos ? m_currentFilePath
+                                                 : m_currentFilePath.substr(slash + 1);
+        state.durationSec = m_player.GetDuration();
+        state.positionSec = m_player.GetSeekTargetTime();
+        state.speed = m_player.GetSpeed();
+    }
+    MacUpdateNowPlaying(state);
+}
+#endif
+
 void App::ProcessEvents() {
     PROFILE_SCOPE();
     SDL_Event event;
@@ -1670,6 +1734,10 @@ void App::ProcessEvents() {
         if (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_F12) {
             m_screenshotPending = true;
         }
+        // Media keys have no meaning to ImGui, so they work regardless of what
+        // has keyboard focus.
+        if (event.type == SDL_EVENT_KEY_DOWN && HandleMediaKey(event.key))
+            continue;
         if (event.type == SDL_EVENT_KEY_DOWN && !ImGui::GetIO().WantCaptureKeyboard) {
             SDL_Keymod mod = event.key.mod;
             bool shift     = (mod & SDL_KMOD_SHIFT)      != 0;
