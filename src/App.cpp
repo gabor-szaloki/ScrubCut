@@ -408,7 +408,20 @@ bool App::Init() {
     // driver probe to create a throwaway device just to check SM6 support —
     // another ~250 ms on the same drivers. With DXBC + fewer-resource-slots,
     // the probe is skipped entirely on Windows 11.
-    std::future<SDL_GPUDevice*> deviceFuture = std::async(std::launch::async, []() {
+    //
+    // GPU API validation: on in debug builds, off in release, overridable
+    // with -gpudebug / -nogpudebug (the latter wins if both are passed).
+#ifdef NDEBUG
+    bool gpuDebug = false;
+#else
+    bool gpuDebug = true;
+#endif
+    if (CommandLine::Get().HasFlag("-gpudebug"))
+        gpuDebug = true;
+    if (CommandLine::Get().HasFlag("-nogpudebug"))
+        gpuDebug = false;
+
+    std::future<SDL_GPUDevice*> deviceFuture = std::async(std::launch::async, [gpuDebug]() {
         PROFILE_SCOPE_N("CreateGPUDevice");
         SDL_PropertiesID props = SDL_CreateProperties();
         SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true);
@@ -416,9 +429,8 @@ bool App::Init() {
         SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN, true);
         SDL_SetBooleanProperty(props,
             SDL_PROP_GPU_DEVICE_CREATE_D3D12_ALLOW_FEWER_RESOURCE_SLOTS_BOOLEAN, true);
-#ifndef NDEBUG
-        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, true);
-#endif
+        // Always set explicitly: SDL defaults debug mode to true when unset.
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, gpuDebug);
         SDL_GPUDevice* device = SDL_CreateGPUDeviceWithProperties(props);
         SDL_DestroyProperties(props);
         return device;
