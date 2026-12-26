@@ -7,7 +7,6 @@
 #include <SDL3/SDL_main.h>
 
 #include <chrono>
-#include <cstring>
 #include <filesystem>
 #include <thread>
 
@@ -89,20 +88,16 @@ static int RunExportFrame(int argc, char* argv[]) {
 }
 
 int main(int argc, char* argv[]) {
+    CommandLine::Get().Init(argc, argv);
+
     // Arm the Tracy profiler before anything else runs so a waiting viewer
     // (tracy-profiler -a 127.0.0.1) can catch the startup flow. The on-demand
     // handshake still races the first ~100 ms; -profile-wait closes that by
     // blocking (bounded) until a viewer attaches. Also toggleable at runtime
     // via Help > Enable Tracy Instrumentation.
-    bool profileWait = false;
-    for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "-profile") == 0) {
-            Profiler::SetEnabled(true);
-        } else if (std::strcmp(argv[i], "-profile-wait") == 0) {
-            Profiler::SetEnabled(true);
-            profileWait = true;
-        }
-    }
+    const bool profileWait = CommandLine::Get().HasFlag("-profile-wait");
+    if (profileWait || CommandLine::Get().HasFlag("-profile"))
+        Profiler::SetEnabled(true);
     if (profileWait) {
         for (int i = 0; i < 1000 && !Profiler::IsConnected(); ++i)
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -111,7 +106,6 @@ int main(int argc, char* argv[]) {
 #ifdef _WIN32
     SetThreadDescription(GetCurrentThread(), L"ScrubCut Main");
 #endif
-    CommandLine::Get().Init(argc, argv);
 
 #ifdef _WIN32
     // The executable uses the Windows subsystem (no console by default).
