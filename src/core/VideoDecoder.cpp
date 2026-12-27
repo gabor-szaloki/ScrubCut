@@ -88,12 +88,20 @@ int VideoDecoder::SendPacket(AVPacket* pkt) {
     return avcodec_send_packet(m_codecCtx, pkt);
 }
 
+void VideoDecoder::FinishFrame(AVFrame* frame) {
+    // Program streams leave some frames without a pts, more so right after a
+    // seek. The player can't place those (and would wait for them forever).
+    if (frame->pts == AV_NOPTS_VALUE)
+        frame->pts = frame->best_effort_timestamp;
+    ApplyContainerCrop(frame);
+}
+
 int VideoDecoder::ReceiveFrame(AVFrame* frame) {
     PROFILE_SCOPE();
     if (!m_codecCtx) return AVERROR(EINVAL);
     int ret = avcodec_receive_frame(m_codecCtx, frame);
     if (ret == 0)
-        ApplyContainerCrop(frame);
+        FinishFrame(frame);
     return ret;
 }
 
@@ -122,7 +130,7 @@ void VideoDecoder::DrainAtEOF(AVFrame* tmp, const std::function<bool(AVFrame*)>&
         int ret = avcodec_receive_frame(m_codecCtx, tmp);
         if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) break;
         if (ret < 0) break;
-        ApplyContainerCrop(tmp);
+        FinishFrame(tmp);
         if (!onFrame(tmp)) break;
     }
 }

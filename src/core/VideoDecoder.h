@@ -59,6 +59,8 @@ public:
     int GetHeight() const;
     AVPixelFormat GetPixelFormat() const;
 private:
+    // Post-process a decoded frame before handing it out.
+    void FinishFrame(AVFrame* frame);
     // Apply container-level (e.g. Matroska PixelCrop*) cropping to a decoded
     // frame. Codec-level cropping is applied by libavcodec itself; container
     // cropping is exported as stream side data and is the caller's job.
