@@ -1,10 +1,13 @@
 #pragma once
 
-#include "core/ConvertedFrame.h"
+#include "core/VideoFrame.h"
 #include "util/FFmpegUtils.h"
 #include "util/Types.h"
 #include <cstdint>
 
+// Prepares decoded frames for display. Most YUV frames are only wrapped
+// (WrapYUV) and get converted by the GPU; the swscale path (ConvertInto)
+// covers the remaining formats.
 class FrameConverter {
 public:
     FrameConverter() = default;
@@ -13,27 +16,26 @@ public:
     FrameConverter(const FrameConverter&) = delete;
     FrameConverter& operator=(const FrameConverter&) = delete;
 
-    // Convert an AVFrame to a 4-byte-per-pixel buffer. Returns a pointer to the
-    // internal buffer, valid until the next Convert() or destruction.
+    // Convert an AVFrame to 4-byte-per-pixel RGB in a caller-owned VideoFrame
+    // (resized, width/height filled in; pts is the caller's business).
     //
-    // For SDR content the output is 8-bit RGBA in sRGB, ready to display as-is.
-    // For HDR content (PQ/HLG transfer) the output is 10-bit-per-channel packed
+    // `mode` is the stream's, not the frame's own transfer tag (they can differ,
+    // e.g. HEVC with an alternative-transfer SEI): it decides the output format,
+    // so it must be the mode whoever uses `dst` goes by.
+    //
+    // For SDR the output is 8-bit RGBA in sRGB, ready to display as-is.
+    // For HDR (PQ/HLG transfer) the output is 10-bit-per-channel packed
     // wide-gamut R'G'B' (AV_PIX_FMT_X2BGR10LE — still 4 bytes/pixel, so the frame
     // cache and texture upload stay the same size); the transfer function and the
     // source primaries (BT.2020 or P3) are left intact for the GPU tone-mapper to
     // decode at draw time.
-    const uint8_t* Convert(AVFrame* frame);
+    bool ConvertInto(const AVFrame* frame, VideoColorMode mode, VideoFrame& dst);
 
-    // Like Convert, but writes into a caller-owned ConvertedFrame (resized,
-    // width/height filled in; pts is the caller's business). Used by the
-    // playback pipeline to convert straight into pooled buffers.
-    bool ConvertInto(AVFrame* frame, ConvertedFrame& dst);
-
-    int GetWidth() const { return m_width; }
-    int GetHeight() const { return m_height; }
-
-    // Color mode of the most recently converted frame (constant per stream).
-    VideoColorMode GetColorMode() const { return m_colorMode; }
+    // Reference `frame`'s planes from `dst` without converting, and work out how
+    // the GPU should convert them. Returns false (leaving `dst` alone) for
+    // formats the GPU pass doesn't handle: RGB, gray, alpha, packed YUV,
+    // big-endian — use ConvertInto for those.
+    static bool WrapYUV(const AVFrame* frame, VideoColorMode mode, VideoFrame& dst);
 
     // Map an FFmpeg transfer characteristic to a VideoColorMode. Shared so the
     // Player can report a file's color mode before the first frame is converted.
@@ -50,20 +52,16 @@ public:
                                           int width, int height);
 
 private:
-    void EnsureContext(AVFrame* frame);
+    void EnsureContext(const AVFrame* frame, VideoColorMode mode);
     int OutputSize() const;                       // bytes for the current context
-    void ScaleInto(AVFrame* frame, uint8_t* dst); // shared sws_scale core
-    void FreeBuffer();
+    void ScaleInto(const AVFrame* frame, uint8_t* dst); // shared sws_scale core
 
     SwsContext* m_swsCtx = nullptr;
-    uint8_t* m_buffer = nullptr;
     int m_width = 0;
     int m_height = 0;
-    int m_bufferSize = 0;
     AVPixelFormat m_srcFmt = AV_PIX_FMT_NONE;
     AVPixelFormat m_dstFmt = AV_PIX_FMT_RGBA;
     // Color tags of the cached context.
-    int m_srcTrc = -1;         // AVColorTransferCharacteristic
     int m_srcColorSpace = -1;  // AVColorSpace
     int m_srcRange = -1;       // AVColorRange
     VideoColorMode m_colorMode = VideoColorMode::SDR;

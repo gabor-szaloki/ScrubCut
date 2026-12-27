@@ -1,20 +1,28 @@
-// HDR->SDR tone-mapping pass: decode the HDR transfer (PQ or HLG), gamut-map
-// BT.2020 -> BT.709 in linear light, apply the selected operator, sRGB-encode.
+// Video pass: convert YUV planes to R'G'B' and, for HDR, decode the transfer
+// (PQ or HLG), gamut-map BT.2020 -> BT.709 in linear light, apply the selected
+// operator, sRGB-encode. SDR video is display-ready after the YUV step.
 // Resource bindings follow the SDL_GPU HLSL convention for fragment shaders:
 // texture/sampler pairs in space2, uniform buffers in space3.
 
-Texture2D uTex : register(t0, space2);
-SamplerState uSmp : register(s0, space2);
+// uTex0: RGB, or Y. uTex1: U, or interleaved UV. uTex2: V.
+Texture2D uTex0 : register(t0, space2);
+Texture2D uTex1 : register(t1, space2);
+Texture2D uTex2 : register(t2, space2);
+SamplerState uSmp0 : register(s0, space2);
+SamplerState uSmp1 : register(s1, space2);
+SamplerState uSmp2 : register(s2, space2);
 
 cbuffer TonemapParams : register(b0, space3) {
-    int uTransfer;    // 0 = PQ, 1 = HLG
+    int uTransfer;    // 0 = PQ, 1 = HLG, 2 = SDR (output as is)
     int uPrimaries;   // matches the VideoColorPrimaries enum: 0=709, 1=2020, 2=P3
     int uTonemapper;  // matches the Tonemapper enum
     float uExposure;
     int uOutputMode;  // 0 = SDR (tone-map to [0,1]), 1 = HDR passthrough
     float uHeadroom;  // display headroom in SDR-white units (>= 1), passthrough only
     float uSdrWhite;  // OS SDR white in scRGB units (80-nit multiples), passthrough only
-    float _pad;
+    int uInput;       // 0 = RGB, 1 = planar Y/U/V, 2 = Y + interleaved UV
+    float4 uChroma;   // chroma uv = luma uv * xy + zw (subsampling and siting)
+    float4 uToRGB[3]; // R'G'B' = dot(row, (Y, U, V, 1))
 };
 
 // SMPTE ST 2084 (PQ) EOTF: encoded [0,1] -> linear, 1.0 == 10000 nits.
@@ -131,8 +139,23 @@ float3 srgb(float3 c) {
     return srgbExt(clamp(c, 0.0, 1.0));
 }
 
+// Encoded R'G'B' of the source pixel. Drawn 1:1, so luma hits texel centers;
+// chroma is interpolated up to full resolution.
+float3 sampleSource(float2 uv) {
+    float4 t0 = uTex0.Sample(uSmp0, uv);
+    float2 cuv = uv * uChroma.xy + uChroma.zw;
+    float2 t1 = uTex1.Sample(uSmp1, cuv).rg;
+    float t2 = uTex2.Sample(uSmp2, cuv).r;
+    if (uInput == 0)
+        return t0.rgb;
+    float4 yuv = float4(t0.r, t1.r, (uInput == 2) ? t1.g : t2, 1.0);
+    return saturate(float3(dot(uToRGB[0], yuv), dot(uToRGB[1], yuv), dot(uToRGB[2], yuv)));
+}
+
 float4 main(float2 vUV : TEXCOORD0) : SV_Target {
-    float3 e = uTex.Sample(uSmp, vUV).rgb;
+    float3 e = sampleSource(vUV);
+    if (uTransfer == 2)
+        return float4(e, 1.0);
 
     float3 lin; // linear BT.2020, in nits
     if (uTransfer == 1) {

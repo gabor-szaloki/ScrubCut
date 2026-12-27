@@ -93,7 +93,7 @@ add_dependencies(ScrubCut generate_version)
 # --- Shaders: HLSL compiled at build time to blobs, embedded into a header ---
 # Windows/Linux: the shadercross CLI (vcpkg host tool sdl3-shadercross)
 # produces SPIRV + DXBC (SM 5.x — deliberately not DXIL, see the GPU device
-# creation comment in App.cpp). macOS: vcpkg can't provision shadercross (no
+# comment in util/GPUDevice.cpp). macOS: vcpkg can't provision shadercross (no
 # DirectX Shader Compiler port there), so glslang compiles HLSL -> SPIRV and
 # spirv-cross derives MSL from it — verified to produce the same MSL interface
 # as shadercross.

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/ConvertedFrame.h"
+#include "core/VideoFrame.h"
 #include "util/FFmpegUtils.h"
 #include "util/Profiler.h"
 #include <chrono>
@@ -8,7 +8,7 @@
 #include <condition_variable>
 #include <queue>
 
-// Queue of display-ready converted frames from ConvertThread to the main
+// Queue of display-ready frames from ConvertThread to the main
 // thread (which picks the due frame and uploads it).
 class FrameQueue {
 public:
@@ -20,7 +20,7 @@ public:
     // Push a frame. Blocks if queue is full. Returns false if aborted or
     // interrupted — the frame is not enqueued in that case, and queue
     // contents are preserved on interrupt.
-    bool Push(ConvertedFramePtr frame) {
+    bool Push(VideoFramePtr frame) {
         PROFILE_SCOPE_N("FrameQueue::Push");
         std::unique_lock<std::mutex> lock(m_mutex);
         {
@@ -36,11 +36,11 @@ public:
     }
 
     // Try to pop without blocking. Returns nullptr if empty.
-    ConvertedFramePtr TryPop() {
+    VideoFramePtr TryPop() {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (m_queue.empty()) return nullptr;
 
-        ConvertedFramePtr front = std::move(m_queue.front());
+        VideoFramePtr front = std::move(m_queue.front());
         m_queue.pop();
         m_condPush.notify_one();
         return front;
@@ -102,7 +102,7 @@ public:
     }
 
 private:
-    std::queue<ConvertedFramePtr> m_queue;
+    std::queue<VideoFramePtr> m_queue;
     std::mutex m_mutex;
     std::condition_variable m_condPush;
     std::condition_variable m_condPop;

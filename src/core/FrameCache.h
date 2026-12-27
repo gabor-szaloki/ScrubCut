@@ -1,22 +1,22 @@
 #pragma once
 
-#include "core/ConvertedFrame.h"
+#include "core/VideoFrame.h"
 #include "util/FFmpegUtils.h"
 #include <algorithm>
 #include <mutex>
 #include <vector>
 
-// One contiguous window of converted frames around the resting playhead,
+// One contiguous window of display-ready frames around the resting playhead,
 // ordered by pts. Player::MaintainCacheWindow keeps it spanning a few GOPs
 // (grow toward the stepping direction, trim the far side) on the seek thread
 // while the main thread steps through it — hence the internal mutex. Entries
-// share ownership of the pixel buffers (see ConvertedFrame), so Put is a
+// share ownership of the pixels (see VideoFrame), so Put is a
 // refcount bump rather than a copy. Frames without a pts are not cached.
 class FrameCache {
 public:
     // Store a frame (sorted insert; an existing entry with the same pts is
     // replaced).
-    void Put(ConvertedFramePtr frame) {
+    void Put(VideoFramePtr frame) {
         if (!frame || frame->pts == AV_NOPTS_VALUE) return;
         std::lock_guard<std::mutex> lock(m_mutex);
         auto it = LowerBound(frame->pts);
@@ -27,7 +27,7 @@ public:
     }
 
     // Find the frame with the largest PTS that is < the given PTS.
-    ConvertedFramePtr FindBefore(int64_t pts) const {
+    VideoFramePtr FindBefore(int64_t pts) const {
         std::lock_guard<std::mutex> lock(m_mutex);
         auto it = LowerBound(pts);
         if (it == m_frames.begin()) return nullptr;
@@ -35,7 +35,7 @@ public:
     }
 
     // Find the frame closest to the given PTS.
-    ConvertedFramePtr FindNearest(int64_t targetPts) const {
+    VideoFramePtr FindNearest(int64_t targetPts) const {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (m_frames.empty()) return nullptr;
         auto it = LowerBound(targetPts);
@@ -46,7 +46,7 @@ public:
     }
 
     // Find exact PTS match.
-    ConvertedFramePtr FindExact(int64_t pts) const {
+    VideoFramePtr FindExact(int64_t pts) const {
         std::lock_guard<std::mutex> lock(m_mutex);
         auto it = LowerBound(pts);
         if (it != m_frames.end() && (*it)->pts == pts) return *it;
@@ -94,15 +94,15 @@ public:
 
 private:
     // First entry with pts >= the given pts. Callers hold m_mutex.
-    std::vector<ConvertedFramePtr>::const_iterator LowerBound(int64_t pts) const {
+    std::vector<VideoFramePtr>::const_iterator LowerBound(int64_t pts) const {
         return std::lower_bound(m_frames.begin(), m_frames.end(), pts,
-            [](const ConvertedFramePtr& f, int64_t p) { return f->pts < p; });
+            [](const VideoFramePtr& f, int64_t p) { return f->pts < p; });
     }
-    std::vector<ConvertedFramePtr>::iterator LowerBound(int64_t pts) {
+    std::vector<VideoFramePtr>::iterator LowerBound(int64_t pts) {
         return std::lower_bound(m_frames.begin(), m_frames.end(), pts,
-            [](const ConvertedFramePtr& f, int64_t p) { return f->pts < p; });
+            [](const VideoFramePtr& f, int64_t p) { return f->pts < p; });
     }
 
     mutable std::mutex m_mutex;
-    std::vector<ConvertedFramePtr> m_frames;
+    std::vector<VideoFramePtr> m_frames;
 };

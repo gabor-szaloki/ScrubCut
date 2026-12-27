@@ -3,6 +3,7 @@
 #include "util/Profiler.h"
 #include "util/CommandLine.h"
 #include "util/AppPaths.h"
+#include "util/GPUDevice.h"
 #include "util/UnicodeNormalize.h"
 #include "scrubcut_version.h"
 #include "scrubcut_shaders.h"
@@ -399,42 +400,7 @@ bool App::Init() {
     // the video subsystem. It overlaps everything below (audio init, window
     // creation, settings, geometry, showing the pre-painted window) and is
     // joined right before SDL_ClaimWindowForGPUDevice.
-    //
-    // The D3D12 fewer-resource-slots property drops the Tier-2
-    // resource-binding requirement (supports older GPUs like Intel
-    // Haswell/Broadwell); legal because we bind no storage resources.
-    // DXBC (SM 5.x) rather than DXIL: our shaders don't need SM6, DXBC works
-    // on all D3D12 hardware, and declaring DXIL would force SDL's D3D12
-    // driver probe to create a throwaway device just to check SM6 support —
-    // another ~250 ms on the same drivers. With DXBC + fewer-resource-slots,
-    // the probe is skipped entirely on Windows 11.
-    //
-    // GPU API validation: on in debug builds, off in release, overridable
-    // with -gpudebug / -nogpudebug (the latter wins if both are passed).
-#ifdef NDEBUG
-    bool gpuDebug = false;
-#else
-    bool gpuDebug = true;
-#endif
-    if (CommandLine::Get().HasFlag("-gpudebug"))
-        gpuDebug = true;
-    if (CommandLine::Get().HasFlag("-nogpudebug"))
-        gpuDebug = false;
-
-    std::future<SDL_GPUDevice*> deviceFuture = std::async(std::launch::async, [gpuDebug]() {
-        PROFILE_SCOPE_N("CreateGPUDevice");
-        SDL_PropertiesID props = SDL_CreateProperties();
-        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true);
-        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_DXBC_BOOLEAN, true);
-        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN, true);
-        SDL_SetBooleanProperty(props,
-            SDL_PROP_GPU_DEVICE_CREATE_D3D12_ALLOW_FEWER_RESOURCE_SLOTS_BOOLEAN, true);
-        // Always set explicitly: SDL defaults debug mode to true when unset.
-        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, gpuDebug);
-        SDL_GPUDevice* device = SDL_CreateGPUDeviceWithProperties(props);
-        SDL_DestroyProperties(props);
-        return device;
-    });
+    std::future<SDL_GPUDevice*> deviceFuture = std::async(std::launch::async, CreateGPUDevice);
 
     {
         PROFILE_SCOPE_N("SDL_Init(audio)");
@@ -607,11 +573,10 @@ bool App::Init() {
     }
     UpdateHDROutput();
 
-    // The GPU HDR->SDR tone-mapper (m_tonemap) is created lazily when the
-    // first HDR video opens — see fetchFrame in RenderFrame(). The Exporter's
-    // background thread runs the same tone-map pass for HDR re-encode exports
-    // (GIF/PNG) on its own command buffers of this device.
-    m_exporter.SetTonemapDevice(m_gpuDevice);
+    // The GPU video pass (m_tonemap) is created lazily when the first video
+    // opens — see EnsureVideoPass(). The Exporter's background thread runs the
+    // same pass for GIF/PNG exports on its own command buffers of this device.
+    m_exporter.SetGPUDevice(m_gpuDevice);
 
     if (!m_ui.Init(m_window, m_gpuDevice, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT)) {
         LOG_ERROR("UIManager::Init failed");
@@ -723,70 +688,42 @@ void App::RenderFrame(bool duringLiveResize) {
     // Render, so a post-Render fetch would buy no latency.
     auto fetchFrame = [&]() {
         PROFILE_SCOPE_N("FetchFrame");
-        const uint8_t* rgba = nullptr;
-        int w = 0, h = 0;
-        if (m_player.TryGetVideoFrame(&rgba, &w, &h)) {
-            VideoColorMode mode = m_player.GetVideoColorMode();
-            if (w != m_videoWidth || h != m_videoHeight || mode != m_videoColorMode) {
-                const bool modeChanged = (mode != m_videoColorMode);
-                m_videoWidth = w;
-                m_videoHeight = h;
-                m_videoColorMode = mode;
-                CreateVideoTexture(w, h);
-                // HDR output is content-gated: (dis)engage as the opened
-                // video's color mode becomes known.
-                if (modeChanged)
-                    UpdateHDROutput();
-            }
-            UploadFrame(rgba, w, h);
-            // Lazily create the tone-map pipeline the first time an HDR
-            // video shows up. Non-fatal on failure (don't retry per frame)
-            // — SDR playback is unaffected; only HDR videos would then
-            // display incorrectly.
-            if (m_videoColorMode != VideoColorMode::SDR && !m_tonemap.IsReady() &&
-                !m_tonemapInitFailed && !m_tonemap.Init(m_gpuDevice)) {
-                m_tonemapInitFailed = true;
-                LOG_ERROR("HDR tone-mapper unavailable; HDR videos may display incorrectly");
-            }
-            // HDR frames carry their PQ/HLG transfer in a 10-bit texture;
-            // map them before ImGui composites them: tone-mapped to SDR on
-            // SDR output, passthrough at native brightness on HDR output.
-            if (m_videoColorMode != VideoColorMode::SDR && m_tonemap.IsReady()) {
-                m_displayTexture = m_tonemap.Process(m_videoTexture, w, h,
-                                                     m_videoColorMode,
-                                                     m_player.GetVideoColorPrimaries(),
-                                                     m_tonemapper,
-                                                     m_swapchainHDR, m_hdrHeadroom,
-                                                     m_sdrWhite);
-                m_lastProcessedTonemapper = m_tonemapper;
-                m_lastProcessedHDROut = m_swapchainHDR;
-                m_lastProcessedHeadroom = m_hdrHeadroom;
-                m_lastProcessedSDRWhite = m_sdrWhite;
-            } else {
-                m_displayTexture = m_videoTexture;
-            }
-        }
+        const VideoFrame* frame = m_player.TryGetVideoFrame();
+        if (!frame) return;
+        VideoColorMode mode = m_player.GetVideoColorMode();
+        const bool modeChanged = (mode != m_videoColorMode);
+        m_videoWidth = frame->width;
+        m_videoHeight = frame->height;
+        m_videoColorMode = mode;
+        // HDR output is content-gated: (dis)engage as the opened video's color
+        // mode becomes known.
+        if (modeChanged)
+            UpdateHDROutput();
+        // Uploading may recreate the texture on display.
+        m_displayTexture = nullptr;
+        if (!m_videoTexture.Upload(m_gpuDevice, *frame, mode))
+            return;
+        // YUV needs converting, and HDR carries its PQ/HLG transfer; run those
+        // through the video pass before ImGui composites them. HDR is
+        // tone-mapped on SDR output and passed through at native brightness on
+        // HDR output. CPU-converted SDR is ready as is — and without a working
+        // pass, HDR (then always RGB) displays incorrectly but still displays.
+        if ((frame->IsYUV() || mode != VideoColorMode::SDR) && m_tonemap.IsReady())
+            ProcessVideoFrame();
+        else
+            m_displayTexture = m_videoTexture.Source().planes[0];
     };
 
     // Re-run the HDR tone-map on the held frame when the operator changes
     // while paused — no new frame arrives then, so fetchFrame() won't.
     auto refreshTonemap = [&]() {
         if (m_videoColorMode != VideoColorMode::SDR && m_tonemap.IsReady() &&
-            m_videoTexture &&
+            m_videoTexture.Source() &&
             (m_tonemapper != m_lastProcessedTonemapper ||
              m_swapchainHDR != m_lastProcessedHDROut ||
              m_hdrHeadroom != m_lastProcessedHeadroom ||
              m_sdrWhite != m_lastProcessedSDRWhite)) {
-            m_displayTexture = m_tonemap.Process(m_videoTexture, m_videoWidth,
-                                                 m_videoHeight, m_videoColorMode,
-                                                 m_player.GetVideoColorPrimaries(),
-                                                 m_tonemapper,
-                                                 m_swapchainHDR, m_hdrHeadroom,
-                                                 m_sdrWhite);
-            m_lastProcessedTonemapper = m_tonemapper;
-            m_lastProcessedHDROut = m_swapchainHDR;
-            m_lastProcessedHeadroom = m_hdrHeadroom;
-            m_lastProcessedSDRWhite = m_sdrWhite;
+            ProcessVideoFrame();
         }
     };
 
@@ -879,15 +816,9 @@ void App::Shutdown() {
     if (m_gpuDevice)
         SDL_WaitForGPUIdle(m_gpuDevice);
 
-    if (m_videoTexture) {
-        SDL_ReleaseGPUTexture(m_gpuDevice, m_videoTexture);
-        m_videoTexture = nullptr;
-    }
+    if (m_gpuDevice)
+        m_videoTexture.Release(m_gpuDevice);
     m_displayTexture = nullptr;
-    if (m_frameTransfer) {
-        SDL_ReleaseGPUTransferBuffer(m_gpuDevice, m_frameTransfer);
-        m_frameTransfer = nullptr;
-    }
     ReleaseSubtitleBitmapTextures();
     m_tonemap.Shutdown();
 
@@ -939,13 +870,15 @@ void App::OpenFile(const std::string& rawPath) {
 
     m_player.Close();
 
-    if (m_videoTexture) {
-        SDL_ReleaseGPUTexture(m_gpuDevice, m_videoTexture);  // deferred-safe
-        m_videoTexture = nullptr;
-    }
+    m_videoTexture.Release(m_gpuDevice);
     m_displayTexture = nullptr;
     m_videoWidth = 0;
     m_videoHeight = 0;
+
+    // YUV frames need the GPU pass; without it the player converts on the CPU.
+    // -cpuconvert forces that, to rule the pass out when colors look wrong.
+    m_player.SetYUVOutput(EnsureVideoPass() && VideoTexture::SupportsYUV(m_gpuDevice) &&
+                          !CommandLine::Get().HasFlag("-cpuconvert"));
 
     if (!m_player.Open(path))
         return;
@@ -1005,7 +938,6 @@ void App::OpenFile(const std::string& rawPath) {
     m_videoWidth = m_player.GetVideoWidth();
     m_videoHeight = m_player.GetVideoHeight();
     m_videoColorMode = m_player.GetVideoColorMode();
-    CreateVideoTexture(m_videoWidth, m_videoHeight);
     // HDR output is content-gated — (dis)engage for the newly opened video.
     UpdateHDROutput();
 
@@ -1035,10 +967,7 @@ void App::CloseFile() {
 
     m_player.Close();
 
-    if (m_videoTexture) {
-        SDL_ReleaseGPUTexture(m_gpuDevice, m_videoTexture);  // deferred-safe
-        m_videoTexture = nullptr;
-    }
+    m_videoTexture.Release(m_gpuDevice);
     m_displayTexture = nullptr;
     m_videoWidth = 0;
     m_videoHeight = 0;
@@ -2795,9 +2724,7 @@ void App::Render() {
     viewportClass.DockNodeFlagsOverrideSet = ImGuiDockNodeFlags_NoTabBar | ImGuiDockNodeFlags_NoDockingOverMe;
     ImGui::SetNextWindowClass(&viewportClass);
     ImGui::Begin("Viewport");
-    // Gate on m_displayTexture, not m_videoTexture: a freshly created texture
-    // has undefined contents (pink garbage on Metal) until the first decoded
-    // frame is uploaded, and m_displayTexture is only set after that upload.
+    // m_displayTexture is only set once a decoded frame has been uploaded.
     if (m_displayTexture && m_player.HasMedia()) {
         PROFILE_SCOPE_N("Viewport panel");
         ImVec2 avail = ImGui::GetContentRegionAvail();
@@ -4669,72 +4596,22 @@ void App::TogglePlayPauseWithFlash() {
     m_playPauseFlashIsPlaying = m_player.IsPlaying();
 }
 
-void App::CreateVideoTexture(int width, int height) {
-    PROFILE_SCOPE();
-    if (m_videoTexture) {
-        SDL_ReleaseGPUTexture(m_gpuDevice, m_videoTexture);
-        m_videoTexture = nullptr;
+bool App::EnsureVideoPass() {
+    if (!m_tonemap.IsReady() && !m_tonemapInitFailed && !m_tonemap.Init(m_gpuDevice)) {
+        m_tonemapInitFailed = true;
+        LOG_ERROR("GPU video pass unavailable; HDR videos may display incorrectly");
     }
-    // May point at the texture released above; don't display anything until
-    // the first frame lands in the new texture.
-    m_displayTexture = nullptr;
-    if (m_frameTransfer) {
-        SDL_ReleaseGPUTransferBuffer(m_gpuDevice, m_frameTransfer);
-        m_frameTransfer = nullptr;
-    }
-
-    // HDR frames are 10-bit packed BT.2020 (still PQ/HLG-encoded) and get
-    // tone-mapped on the GPU; SDR frames are ready-to-display 8-bit sRGB.
-    // (X2BGR10LE == R10G10B10A2_UNORM, both 4 bytes/pixel.)
-    const bool hdr = (m_videoColorMode != VideoColorMode::SDR);
-
-    SDL_GPUTextureCreateInfo texInfo = {};
-    texInfo.type = SDL_GPU_TEXTURETYPE_2D;
-    texInfo.format = hdr ? SDL_GPU_TEXTUREFORMAT_R10G10B10A2_UNORM
-                         : SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
-    texInfo.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
-    texInfo.width = static_cast<Uint32>(width);
-    texInfo.height = static_cast<Uint32>(height);
-    texInfo.layer_count_or_depth = 1;
-    texInfo.num_levels = 1;
-    m_videoTexture = SDL_CreateGPUTexture(m_gpuDevice, &texInfo);
-    if (!m_videoTexture) {
-        LOG_ERROR("CreateVideoTexture failed: %s", SDL_GetError());
-        return;
-    }
-
-    SDL_GPUTransferBufferCreateInfo tbInfo = {};
-    tbInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-    tbInfo.size = static_cast<Uint32>(width) * height * 4;
-    m_frameTransfer = SDL_CreateGPUTransferBuffer(m_gpuDevice, &tbInfo);
-    if (!m_frameTransfer)
-        LOG_ERROR("CreateVideoTexture: transfer buffer failed: %s", SDL_GetError());
+    return m_tonemap.IsReady();
 }
 
-void App::UploadFrame(const uint8_t* rgba, int width, int height) {
-    PROFILE_SCOPE();
-    if (!m_videoTexture || !m_frameTransfer) return;
-
-    void* mapped = SDL_MapGPUTransferBuffer(m_gpuDevice, m_frameTransfer, true);
-    if (!mapped) return;
-    std::memcpy(mapped, rgba, static_cast<size_t>(width) * height * 4);
-    SDL_UnmapGPUTransferBuffer(m_gpuDevice, m_frameTransfer);
-
-    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(m_gpuDevice);
-    if (!cmd) return;
-    SDL_GPUCopyPass* pass = SDL_BeginGPUCopyPass(cmd);
-    SDL_GPUTextureTransferInfo src = {};
-    src.transfer_buffer = m_frameTransfer;
-    src.pixels_per_row = static_cast<Uint32>(width);
-    src.rows_per_layer = static_cast<Uint32>(height);
-    SDL_GPUTextureRegion dst = {};
-    dst.texture = m_videoTexture;
-    dst.w = static_cast<Uint32>(width);
-    dst.h = static_cast<Uint32>(height);
-    dst.d = 1;
-    SDL_UploadToGPUTexture(pass, &src, &dst, true);
-    SDL_EndGPUCopyPass(pass);
-    SDL_SubmitGPUCommandBuffer(cmd);
+void App::ProcessVideoFrame() {
+    m_displayTexture = m_tonemap.Process(m_videoTexture.Source(), m_videoColorMode,
+                                         m_player.GetVideoColorPrimaries(), m_tonemapper,
+                                         m_swapchainHDR, m_hdrHeadroom, m_sdrWhite);
+    m_lastProcessedTonemapper = m_tonemapper;
+    m_lastProcessedHDROut = m_swapchainHDR;
+    m_lastProcessedHeadroom = m_hdrHeadroom;
+    m_lastProcessedSDRWhite = m_sdrWhite;
 }
 
 #ifdef _WIN32

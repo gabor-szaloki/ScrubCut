@@ -737,7 +737,7 @@ void Player::StepFrame(int direction) {
         // Forward: check if next frame is already in cache.
         if (m_lastDisplayedPts != AV_NOPTS_VALUE) {
             int64_t nextPts = m_lastDisplayedPts + frameTicks;
-            ConvertedFramePtr cached = m_frameCache.FindNearest(nextPts);
+            VideoFramePtr cached = m_frameCache.FindNearest(nextPts);
             if (cached && cached->pts > m_lastDisplayedPts &&
                 std::abs(cached->pts - nextPts) <= halfFrame) {
                 double frameSec = static_cast<double>(cached->pts) * av_q2d(tb);
@@ -776,7 +776,7 @@ void Player::StepFrame(int direction) {
             resyncToDisplayed();
 
         auto stageFromQueue = [&]() -> bool {
-            ConvertedFramePtr f = m_videoFrameQueue.TryPop();
+            VideoFramePtr f = m_videoFrameQueue.TryPop();
             if (!f) return false;
             m_clock.SetTime(static_cast<double>(f->pts) * av_q2d(tb));
             m_lastDisplayedPts = f->pts;
@@ -834,7 +834,7 @@ void Player::StepFrame(int direction) {
         if (m_lastDisplayedPts != AV_NOPTS_VALUE) {
             AVRational tb = m_demuxer.GetVideoTimeBase();
             int64_t frameTicks = static_cast<int64_t>(GetFrameDuration() / av_q2d(tb));
-            ConvertedFramePtr cached = m_frameCache.FindBefore(m_lastDisplayedPts);
+            VideoFramePtr cached = m_frameCache.FindBefore(m_lastDisplayedPts);
             if (cached &&
                 std::abs(cached->pts - (m_lastDisplayedPts - frameTicks)) <= frameTicks / 2) {
                 PROFILE_MARK("StepBack cache hit");
@@ -885,7 +885,7 @@ double Player::GetFrameDuration() const {
     return (fps > 0) ? 1.0 / fps : 1.0 / 30.0;
 }
 
-ConvertedFramePtr Player::AcquirePooledFrame() {
+VideoFramePtr Player::AcquirePooledFrame() {
     std::lock_guard<std::mutex> lock(m_framePoolMutex);
     for (auto& f : m_framePool) {
         if (f.use_count() == 1) {  // only the pool holds it — free to reuse
@@ -895,14 +895,25 @@ ConvertedFramePtr Player::AcquirePooledFrame() {
             return f;
         }
     }
-    m_framePool.push_back(std::make_shared<ConvertedFrame>());
+    m_framePool.push_back(std::make_shared<VideoFrame>());
     return m_framePool.back();
 }
 
-ConvertedFramePtr Player::ConvertToPooledFrame(FrameConverter& conv, AVFrame* frame) {
-    ConvertedFramePtr cf = AcquirePooledFrame();
-    if (!conv.ConvertInto(frame, *cf))
-        return nullptr;
+VideoFramePtr Player::PrepareFrame(FrameConverter& conv, AVFrame* frame) {
+    PROFILE_SCOPE();
+    VideoFramePtr cf;
+    if (m_yuvOutput) {
+        // Not pooled: the planes belong to the decoder's own buffer pool, and
+        // must go back to it as soon as the last user drops the frame.
+        cf = std::make_shared<VideoFrame>();
+        if (!FrameConverter::WrapYUV(frame, m_videoColorMode, *cf))
+            cf.reset();
+    }
+    if (!cf) {
+        cf = AcquirePooledFrame();
+        if (!conv.ConvertInto(frame, m_videoColorMode, *cf))
+            return nullptr;
+    }
     cf->pts = frame->pts;
     cf->keyframe = (frame->flags & AV_FRAME_FLAG_KEY) != 0;
     return cf;
@@ -911,7 +922,7 @@ ConvertedFramePtr Player::ConvertToPooledFrame(FrameConverter& conv, AVFrame* fr
 // Stage `frame` as the next frame TryGetVideoFrame hands to the renderer,
 // optionally inserting it into the backward-step cache (cache hits must not
 // re-Put). Returns false when `frame` is null (e.g. conversion failed).
-bool Player::StageFrame(ConvertedFramePtr frame, bool putInCache) {
+bool Player::StageFrame(VideoFramePtr frame, bool putInCache) {
     if (!frame) return false;
     if (putInCache) m_frameCache.Put(frame);
     std::lock_guard<std::mutex> lock(m_stagedFrameMutex);
@@ -919,7 +930,7 @@ bool Player::StageFrame(ConvertedFramePtr frame, bool putInCache) {
     return true;
 }
 
-ConvertedFramePtr Player::TakeStagedFrame() {
+VideoFramePtr Player::TakeStagedFrame() {
     std::lock_guard<std::mutex> lock(m_stagedFrameMutex);
     return std::move(m_stagedFrame);
 }
@@ -1180,8 +1191,8 @@ done:
             FilterAudioQueueBefore(frameSec);
         }
 
-        // Only convert the final target frame to RGBA (skip intermediates for speed)
-        bool staged = StageFrame(ConvertToPooledFrame(m_frameConverter, bestFrame),
+        // Only prepare the final target frame (skip intermediates for speed)
+        bool staged = StageFrame(PrepareFrame(m_frameConverter, bestFrame),
                                  /*putInCache=*/true);
 
         av_frame_free(&bestFrame);
@@ -1256,7 +1267,7 @@ bool Player::SyncSeekAndDecodeBefore(double seekSec, int64_t maxPts) {
                 if (frame->pts < maxPts) {
                     // Cache every predecessor we had to decode anyway —
                     // subsequent back-steps hit these instead of re-seeking.
-                    if (ConvertedFramePtr cf = ConvertToPooledFrame(m_frameConverter, frame)) {
+                    if (VideoFramePtr cf = PrepareFrame(m_frameConverter, frame)) {
                         m_frameCache.Put(std::move(cf));
                         gotAny = true;
                     }
@@ -1283,7 +1294,7 @@ bool Player::SyncSeekAndDecodeBefore(double seekSec, int64_t maxPts) {
     if (!gotAny)
         return false;
 
-    ConvertedFramePtr best = m_frameCache.FindBefore(maxPts);
+    VideoFramePtr best = m_frameCache.FindBefore(maxPts);
     if (!best)
         return false;
     m_clock.SetTime(static_cast<double>(best->pts) * av_q2d(m_demuxer.GetVideoTimeBase()));
@@ -1371,7 +1382,7 @@ bool Player::MaintainCacheWindow(int64_t centerPts, const std::function<bool()>&
                         if (f->pts > pastPts) return false;  // capped and past the playhead — done
                         m_frameCache.DiscardBefore(m_frameCache.StartPts() + 1);  // slide
                     }
-                    if (ConvertedFramePtr cf = ConvertToPooledFrame(m_cacheConverter, f)) {
+                    if (VideoFramePtr cf = PrepareFrame(m_cacheConverter, f)) {
                         if (anchorNext) {
                             cf->keyframe = true;
                             anchorNext = false;
@@ -1547,22 +1558,19 @@ void Player::TrimCacheBehindPlayhead(int64_t displayedPts) {
 
 // --- TryGetVideoFrame (used during playback) ---
 
-bool Player::TryGetVideoFrame(const uint8_t** outRGBA, int* outWidth, int* outHeight) {
-    if (!m_hasMedia) return false;
+const VideoFrame* Player::TryGetVideoFrame() {
+    if (!m_hasMedia) return nullptr;
     PROFILE_SCOPE();
 
     // Return the frame staged by a synchronous decode (seek/step)
-    if (ConvertedFramePtr staged = TakeStagedFrame()) {
+    if (VideoFramePtr staged = TakeStagedFrame()) {
         m_displayedFrame = std::move(staged);
-        *outRGBA = m_displayedFrame->data();
-        *outWidth = m_displayedFrame->width;
-        *outHeight = m_displayedFrame->height;
-        return true;
+        return m_displayedFrame.get();
     }
 
     // Only consume from async queue when playing
     if (!m_playing.load(std::memory_order_relaxed)) {
-        return false;
+        return nullptr;
     }
 
     AVRational tb = m_demuxer.GetVideoTimeBase();
@@ -1573,7 +1581,7 @@ bool Player::TryGetVideoFrame(const uint8_t** outRGBA, int* outWidth, int* outHe
         while (true) {
             int64_t pts = m_videoFrameQueue.PeekPts();
             if (pts == AV_NOPTS_VALUE) {
-                return false; // no frames yet, keep waiting
+                return nullptr; // no frames yet, keep waiting
             }
             double frameSec = static_cast<double>(pts) * av_q2d(tb);
             if (frameSec >= m_resumeTime - frameDur) {
@@ -1598,7 +1606,7 @@ bool Player::TryGetVideoFrame(const uint8_t** outRGBA, int* outWidth, int* outHe
             // Drop this frame — it's before our resume point
             if (!m_videoFrameQueue.TryPop()) break;
         }
-        if (m_waitingForResumeFrame) return false;
+        if (m_waitingForResumeFrame) return nullptr;
     }
 
     double clockSec = m_clock.GetTime();
@@ -1607,9 +1615,9 @@ bool Player::TryGetVideoFrame(const uint8_t** outRGBA, int* outWidth, int* outHe
     // anyway.
     m_dropFramesBeforeSec.store(clockSec - frameDur, std::memory_order_relaxed);
 
-    // Frames arrive already converted (ConvertThread does the RGBA
-    // conversion) — pick the newest one that's due against the clock.
-    ConvertedFramePtr best;
+    // Frames arrive ready to upload (see ConvertThread) — pick the newest one
+    // that's due against the clock.
+    VideoFramePtr best;
 
     while (true) {
         int64_t pts = m_videoFrameQueue.PeekPts();
@@ -1621,7 +1629,7 @@ bool Player::TryGetVideoFrame(const uint8_t** outRGBA, int* outWidth, int* outHe
             break; // too early
         }
 
-        ConvertedFramePtr f = m_videoFrameQueue.TryPop();
+        VideoFramePtr f = m_videoFrameQueue.TryPop();
         if (!f) break;
         best = std::move(f);
 
@@ -1629,7 +1637,7 @@ bool Player::TryGetVideoFrame(const uint8_t** outRGBA, int* outWidth, int* outHe
         if (late <= frameDur) break;
     }
 
-    if (!best) return false;
+    if (!best) return nullptr;
 
     m_lastDisplayedPts = best->pts;
 
@@ -1651,10 +1659,7 @@ bool Player::TryGetVideoFrame(const uint8_t** outRGBA, int* outWidth, int* outHe
     TrimCacheBehindPlayhead(best->pts);
     m_displayedFrame = std::move(best);
 
-    *outRGBA = m_displayedFrame->data();
-    *outWidth = m_displayedFrame->width;
-    *outHeight = m_displayedFrame->height;
-    return true;
+    return m_displayedFrame.get();
 }
 
 // --- Thread management ---
@@ -1924,15 +1929,16 @@ void Player::VideoDecodeThread() {
     av_frame_free(&frame);
 }
 
-// Convert stage: decoded AVFrames in, display-ready ConvertedFrames out.
-// Running this on its own thread keeps decode and sws_scale in parallel —
-// together they can't sustain high-speed playback rates serially — and keeps
-// both off the main thread.
+// Convert stage: decoded AVFrames in, display-ready VideoFrames out. Usually
+// just takes a reference (the GPU converts); formats that need sws_scale do
+// the conversion here. Running that on its own thread keeps decode and
+// sws_scale in parallel — together they can't sustain high-speed playback rates
+// serially — and keeps both off the main thread.
 void Player::ConvertThread() {
     SetCurrentThreadName(L"ScrubCut Convert");
     PROFILE_THREAD("Player Convert");
     AVFrame* frame = av_frame_alloc();
-    ConvertedFramePtr held;  // frame awaiting push (preserved across park)
+    VideoFramePtr held;  // frame awaiting push (preserved across park)
     uint64_t heldGen = 0;
 
     while (true) {
@@ -1966,7 +1972,7 @@ void Player::ConvertThread() {
             }
         }
 
-        ConvertedFramePtr cf = ConvertToPooledFrame(m_frameConverter, frame);
+        VideoFramePtr cf = PrepareFrame(m_frameConverter, frame);
         av_frame_unref(frame);
         if (!cf) continue;
         if (!m_videoFrameQueue.Push(cf)) {

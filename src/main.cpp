@@ -2,17 +2,39 @@
 #include "util/CommandLine.h"
 #include "util/Profiler.h"
 #include "export/Exporter.h"
+#include "util/GPUDevice.h"
+#include "util/Log.h"
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 
 #include <chrono>
 #include <filesystem>
+#include <optional>
 #include <thread>
 
 #ifdef _WIN32
 #include <windows.h>
 #endif
+
+// GPU device for headless GIF/PNG exports, which convert video frames the same
+// way the UI does. No window needed. If there's no usable GPU the export still
+// runs: SDR falls back to the CPU, HDR reports an error.
+struct HeadlessGPU {
+    SDL_GPUDevice* device = nullptr;
+    HeadlessGPU() {
+        PROFILE_SCOPE_N("HeadlessGPU::Init");
+        SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1");  // no Dock icon or focus steal
+        if (SDL_Init(SDL_INIT_VIDEO))
+            device = CreateGPUDevice();
+        if (!device)
+            LOG_WARN("No GPU device (%s), converting video on the CPU", SDL_GetError());
+    }
+    ~HeadlessGPU() {
+        if (device) SDL_DestroyGPUDevice(device);
+        SDL_Quit();
+    }
+};
 
 // Headless single-segment export:
 //   ScrubCut -export-segment <startSec> <endSec> <inputPath> [outputBasePath] [-gif] [-speed <x>]
@@ -45,7 +67,14 @@ static int RunExportSegment(int argc, char* argv[]) {
     r.speed = std::stod(CommandLine::Get().GetValue("-speed", "1"));
     s.segments.push_back(r);
 
+    // Declared before the exporter so it outlives it. Stream copy needs no GPU.
+    std::optional<HeadlessGPU> gpu;
+    if (r.mode == ExportMode::GIF)
+        gpu.emplace();
+
     Exporter exp;
+    if (gpu)
+        exp.SetGPUDevice(gpu->device);
     exp.Start(input, s);
     while (exp.IsRunning())
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -62,7 +91,7 @@ static int RunExportFrame(int argc, char* argv[]) {
         return 1;
     }
     std::string input = argv[3];
-    std::string outputBase = (argc >= 5) ? argv[4] : "";
+    std::string outputBase = (argc >= 5 && argv[4][0] != '-') ? argv[4] : "";
     if (outputBase.empty()) {
         std::filesystem::path p(input);
         outputBase = (p.parent_path() / p.stem()).string();
@@ -76,7 +105,9 @@ static int RunExportFrame(int argc, char* argv[]) {
     f.colorIndex = 0;
     s.frames.push_back(f);
 
+    HeadlessGPU gpu;  // declared before the exporter so it outlives it
     Exporter exp;
+    exp.SetGPUDevice(gpu.device);
     exp.Start(input, s);
     while (exp.IsRunning())
         std::this_thread::sleep_for(std::chrono::milliseconds(100));

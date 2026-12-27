@@ -154,6 +154,7 @@ Shortcuts are grouped the same way as the in-app help panel (press **?**).
 | `-profile`       | Arm the [Tracy](https://github.com/wolfpld/tracy) profiler instrumentation. |
 | `-profile-wait`  | Like `-profile`, but block at launch until a Tracy viewer connects so the startup flow is fully captured. |
 | `-log`           | Allocate a console for stdout/stderr (Windows only)             |
+| `-cpuconvert`    | Convert video colors on the CPU instead of the GPU, to rule out GPU issues when colors look wrong. |
 | `-gpudebug` / `-nogpudebug` | Force GPU API validation on or off (default: on in debug builds, off in release). |
 | `-resetlayout`   | Reset the docked panel layout to defaults                       |
 | `-export-segment <startSec> <endSec> <input> [outputBase] [-gif] [-speed <x>]` | Headless export of a single segment; no UI. Defaults `outputBase` to the input's directory and stem. Output is `<outputBase>_001.<input_ext>` (or `.gif`). |

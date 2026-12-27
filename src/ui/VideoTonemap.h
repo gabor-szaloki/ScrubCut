@@ -1,19 +1,21 @@
 #pragma once
 
+#include "ui/VideoTexture.h"
 #include "util/Types.h"
 
 #include <SDL3/SDL_gpu.h>
 
 #include <cstdint>
-#include <vector>
 
-// GPU HDR->SDR tone-mapper.
+// GPU video conversion pass: YUV -> RGB, and tone-mapping for HDR.
 //
-// HDR frames reach us as 10-bit BT.2020 R'G'B' still carrying their PQ/HLG
-// transfer function (see FrameConverter). This renders that source texture
-// through a fragment shader that decodes the transfer, converts BT.2020 -> 709,
-// tone-maps to SDR with the selected operator, and sRGB-encodes the result into
-// an 8-bit texture that the rest of the UI composites like an ordinary SDR frame.
+// Most frames reach us as the decoder's YUV planes (see VideoTexture); the
+// fragment shader applies the stream's matrix and range. SDR is then done. HDR
+// still carries its PQ/HLG transfer function: the shader decodes it, converts
+// BT.2020 -> 709, tone-maps to SDR with the selected operator, and sRGB-encodes
+// the result into an 8-bit texture that the rest of the UI composites like an
+// ordinary SDR frame. HDR can also arrive as packed 10-bit R'G'B' (CPU
+// conversion).
 class VideoTonemap {
 public:
     ~VideoTonemap();
@@ -26,8 +28,9 @@ public:
 
     bool IsReady() const { return m_ready; }
 
-    // Tone-map an HDR source texture (`srcTex`, `width`x`height`, color `mode`)
-    // into an internally-owned texture, returning that texture. With
+    // Convert `src` (color `mode`) into an internally-owned texture, returning
+    // that texture. SDR sources give plain RGBA8 and ignore the parameters
+    // after `mode`. For HDR sources, with
     // `hdrPassthrough` false: SDR tone-mapping with the selected operator into
     // an RGBA8 texture (extended-sRGB values clamped to [0,1]). With it true
     // (HDR output active): linear light with a soft rolloff at `headroom`
@@ -40,25 +43,23 @@ public:
     // Shutdown(), or destruction; the render is submitted on its own command
     // buffer, so in-order submission makes the result visible to the frame's
     // later UI submission.
-    SDL_GPUTexture* Process(SDL_GPUTexture* srcTex, int width, int height, VideoColorMode mode,
+    SDL_GPUTexture* Process(const VideoSource& src, VideoColorMode mode,
                             VideoColorPrimaries primaries, Tonemapper tonemapper,
                             bool hdrPassthrough = false, float headroom = 1.0f,
                             float sdrWhite = 1.0f);
 
-    // Tone-map raw HDR pixel data (10-bit packed AV_PIX_FMT_X2BGR10LE, as
-    // produced by FrameConverter for HDR) into a tightly-packed 8-bit RGBA
-    // buffer, top row first. Uploads the data itself, so no source texture is
-    // needed — used by the export path. `outRGBA` is resized to width*height*4.
-    // Returns false if not ready or on error. Blocks until the GPU finishes.
-    // Same math as Process(), so exports match the display.
-    bool RenderToBuffer(const uint8_t* src, int width, int height, VideoColorMode mode,
+    // Convert a frame into 8-bit RGBA on the CPU side (`dst`, `dstPitch` bytes
+    // per row, top row first) — the export path. Same upload and shader as the
+    // display (HDR is tone-mapped for SDR output), so exports match it. Returns
+    // false if not ready or on error. Blocks until the GPU finishes.
+    bool RenderToBuffer(const VideoFrame& frame, VideoColorMode mode,
                         VideoColorPrimaries primaries, Tonemapper tonemapper,
-                        std::vector<uint8_t>& outRGBA);
+                        uint8_t* dst, size_t dstPitch);
 
 private:
     bool EnsureTarget(int width, int height, SDL_GPUTextureFormat format);
-    // Record the fullscreen tone-map pass rendering `srcTex` into m_outTex.
-    void RecordRenderPass(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* srcTex,
+    // Record the fullscreen pass rendering `src` into m_outTex.
+    void RecordRenderPass(SDL_GPUCommandBuffer* cmd, const VideoSource& src,
                           VideoColorMode mode, VideoColorPrimaries primaries,
                           Tonemapper tonemapper, bool hdrPassthrough, float headroom,
                           float sdrWhite);
@@ -74,11 +75,8 @@ private:
     SDL_GPUTextureFormat m_outFormat = SDL_GPU_TEXTUREFORMAT_INVALID;
     int m_outW = 0;
     int m_outH = 0;
-    SDL_GPUTexture* m_inTex = nullptr;  // source upload texture for RenderToBuffer
-    int m_inW = 0;
-    int m_inH = 0;
-    SDL_GPUTransferBuffer* m_uploadTB = nullptr;    // sized with m_inTex
-    SDL_GPUTransferBuffer* m_downloadTB = nullptr;  // sized with m_outTex
+    VideoTexture m_upload;  // source textures for RenderToBuffer
+    SDL_GPUTransferBuffer* m_downloadTB = nullptr;  // sized for m_downloadW x H
     int m_downloadW = 0;
     int m_downloadH = 0;
 };

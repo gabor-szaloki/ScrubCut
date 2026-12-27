@@ -12,6 +12,8 @@
 #include <mutex>
 #include <vector>
 
+class FrameConverter;
+
 class Exporter {
 public:
     struct Progress {
@@ -59,11 +61,11 @@ public:
     void Start(const std::string& inputPath, const ExportSettings& settings);
     void Cancel();
 
-    // Provide the shared GPU device so the export thread can run the HDR
-    // tone-map pass (VideoTonemap) on its own command buffers. Owned by App;
-    // call once after device creation. Without it, HDR re-encode exports fail
+    // Provide the GPU device that converts video frames for GIF/PNG exports (on
+    // the export thread's own command buffers). Must outlive the exporter's
+    // last export. Without one, SDR converts on the CPU and HDR exports fail
     // with an error rather than producing wrong output.
-    void SetTonemapDevice(SDL_GPUDevice* device) { m_gpuDevice = device; }
+    void SetGPUDevice(SDL_GPUDevice* device) { m_gpuDevice = device; }
     void ResetProgress() { if (!m_progress.running) m_progress.Reset(); }
     const Progress& GetProgress() const { return m_progress; }
     bool IsRunning() const { return m_progress.running; }
@@ -84,9 +86,13 @@ public:
 private:
     void ExportThread();
 
-    // Lazily create the tone-map pipeline on the shared device. Returns true
-    // if the tone-mapper is ready to use.
-    bool EnsureTonemap();
+    // Lazily set up the GPU video pass. Returns true if it's ready to use.
+    bool EnsureVideoPass();
+
+    // Convert a decoded frame to display-ready 8-bit RGBA, the way the viewport
+    // shows it. Formats the GPU pass can't read go through `fallback` first.
+    bool ConvertToRGBA(const AVFrame* frame, VideoColorMode mode, VideoColorPrimaries primaries,
+                       FrameConverter& fallback, uint8_t* dst, size_t dstPitch);
 
     bool ExportSegmentStreamCopy(const std::string& inputPath,
                                   const TimeRange& range,
@@ -113,7 +119,7 @@ private:
     mutable std::mutex m_outputPathsMutex;
     std::vector<std::string> m_outputPaths;
 
-    // Shared GPU device for HDR tone-mapping on the export thread (set by App).
+    // GPU device for the video pass on the export thread (not owned).
     SDL_GPUDevice* m_gpuDevice = nullptr;
     VideoTonemap m_tonemap;
 };

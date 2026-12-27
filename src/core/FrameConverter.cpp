@@ -18,6 +18,18 @@ static int SwsColorSpace(AVColorSpace cs) {
     }
 }
 
+// Luma weights (Kr, Kb) of the same set, for the GPU conversion.
+static void LumaWeights(AVColorSpace cs, double& kr, double& kb) {
+    switch (cs) {
+        case AVCOL_SPC_BT709:      kr = 0.2126; kb = 0.0722; break;
+        case AVCOL_SPC_FCC:        kr = 0.30;   kb = 0.11;   break;
+        case AVCOL_SPC_SMPTE240M:  kr = 0.212;  kb = 0.087;  break;
+        case AVCOL_SPC_BT2020_NCL:
+        case AVCOL_SPC_BT2020_CL:  kr = 0.2627; kb = 0.0593; break;
+        default:                   kr = 0.299;  kb = 0.114;  break;
+    }
+}
+
 VideoColorMode FrameConverter::ColorModeForTransfer(int colorTrc) {
     switch (colorTrc) {
         case AVCOL_TRC_SMPTE2084:    return VideoColorMode::HDR_PQ;   // HDR10 / PQ
@@ -49,40 +61,14 @@ AVColorSpace FrameConverter::ResolveColorSpace(AVColorSpace tagged, VideoColorMo
 FrameConverter::~FrameConverter() {
     if (m_swsCtx)
         sws_freeContext(m_swsCtx);
-    FreeBuffer();
 }
 
-const uint8_t* FrameConverter::Convert(AVFrame* frame) {
-    PROFILE_SCOPE();
-    if (!frame)
-        return nullptr;
-
-    EnsureContext(frame);
-    if (!m_swsCtx)
-        return nullptr;
-
-    int needed = OutputSize();
-    if (needed > m_bufferSize) {
-        FreeBuffer();
-        m_bufferSize = needed;
-        m_buffer = static_cast<uint8_t*>(av_malloc(m_bufferSize + ConvertedFrame::kSwsPadding));
-        if (!m_buffer) {
-            LOG_ERROR("FrameConverter: failed to allocate %d-byte output buffer", needed);
-            m_bufferSize = 0;
-            return nullptr;
-        }
-    }
-
-    ScaleInto(frame, m_buffer);
-    return m_buffer;
-}
-
-bool FrameConverter::ConvertInto(AVFrame* frame, ConvertedFrame& dst) {
+bool FrameConverter::ConvertInto(const AVFrame* frame, VideoColorMode mode, VideoFrame& dst) {
     PROFILE_SCOPE();
     if (!frame)
         return false;
 
-    EnsureContext(frame);
+    EnsureContext(frame, mode);
     if (!m_swsCtx)
         return false;
 
@@ -93,11 +79,93 @@ bool FrameConverter::ConvertInto(AVFrame* frame, ConvertedFrame& dst) {
     return true;
 }
 
+bool FrameConverter::WrapYUV(const AVFrame* frame, VideoColorMode mode, VideoFrame& dst) {
+    const AVPixelFormat fmt = static_cast<AVPixelFormat>(frame->format);
+    const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(fmt);
+    constexpr uint64_t kUnsupported = AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_PAL |
+        AV_PIX_FMT_FLAG_BE | AV_PIX_FMT_FLAG_BITSTREAM | AV_PIX_FMT_FLAG_HWACCEL |
+        AV_PIX_FMT_FLAG_ALPHA | AV_PIX_FMT_FLAG_BAYER | AV_PIX_FMT_FLAG_FLOAT;
+    if (!desc || (desc->flags & kUnsupported) || desc->nb_components != 3)
+        return false;
+
+    // Accept exactly Y | U | V and Y | UV planes, 8 to 16 bits per sample.
+    const AVComponentDescriptor& y = desc->comp[0];
+    const AVComponentDescriptor& u = desc->comp[1];
+    const AVComponentDescriptor& v = desc->comp[2];
+    const int bytes = (y.depth > 8) ? 2 : 1;
+    if (y.depth < 8 || y.depth > 16 || u.depth != y.depth || v.depth != y.depth ||
+        u.shift != y.shift || v.shift != y.shift ||
+        y.plane != 0 || y.step != bytes || y.offset != 0 || u.plane != 1 || u.offset != 0)
+        return false;
+    const bool planar = v.plane == 2 && v.offset == 0 && u.step == bytes && v.step == bytes;
+    const bool interleaved = v.plane == 1 && v.offset == bytes && u.step == 2 * bytes &&
+                             v.step == 2 * bytes;
+    if (!planar && !interleaved)
+        return false;
+
+    YUVLayout yuv;
+    yuv.planes = planar ? 3 : 2;
+    yuv.bytesPerSample = bytes;
+    yuv.log2ChromaW = desc->log2_chroma_w;
+    yuv.log2ChromaH = desc->log2_chroma_h;
+
+    // Chroma siting. Untagged video is left-sited (the MPEG-2/H.264/HEVC
+    // default); 'center' is halfway between the covered luma samples.
+    const float midX = ((1 << yuv.log2ChromaW) - 1) * 0.5f;
+    const float midY = ((1 << yuv.log2ChromaH) - 1) * 0.5f;
+    yuv.chromaPosX = 0.0f;
+    yuv.chromaPosY = midY;
+    switch (frame->chroma_location) {
+        case AVCHROMA_LOC_CENTER:     yuv.chromaPosX = midX; break;
+        case AVCHROMA_LOC_TOPLEFT:    yuv.chromaPosY = 0.0f; break;
+        case AVCHROMA_LOC_TOP:        yuv.chromaPosX = midX; yuv.chromaPosY = 0.0f; break;
+        case AVCHROMA_LOC_BOTTOMLEFT: yuv.chromaPosY = 2.0f * midY; break;
+        case AVCHROMA_LOC_BOTTOM:     yuv.chromaPosX = midX; yuv.chromaPosY = 2.0f * midY; break;
+        default: break;
+    }
+
+    // Texture sample [0,1] -> code value -> Y' in [0,1], Cb/Cr in [-0.5,0.5].
+    const bool fullRange = frame->color_range == AVCOL_RANGE_JPEG ||
+        fmt == AV_PIX_FMT_YUVJ420P || fmt == AV_PIX_FMT_YUVJ422P ||
+        fmt == AV_PIX_FMT_YUVJ444P || fmt == AV_PIX_FMT_YUVJ440P ||
+        fmt == AV_PIX_FMT_YUVJ411P;
+    const double texToCode = (bytes == 2 ? 65535.0 : 255.0) / (1 << y.shift);
+    const double unit = 1 << (y.depth - 8);
+    const double maxCode = (1 << y.depth) - 1;
+    const double yScale = texToCode / (fullRange ? maxCode : 219.0 * unit);
+    const double yOffset = fullRange ? 0.0 : 16.0 / 219.0;
+    const double cScale = texToCode / (fullRange ? maxCode : 224.0 * unit);
+    const double cOffset = fullRange ? 128.0 * unit / maxCode : 128.0 / 224.0;
+
+    double kr, kb;
+    LumaWeights(ResolveColorSpace(frame->colorspace, mode,
+                                  frame->width, frame->height), kr, kb);
+    const double kg = 1.0 - kr - kb;
+    const double cb[3] = { 0.0, -2.0 * kb * (1.0 - kb) / kg, 2.0 * (1.0 - kb) };
+    const double cr[3] = { 2.0 * (1.0 - kr), -2.0 * kr * (1.0 - kr) / kg, 0.0 };
+    for (int c = 0; c < 3; c++) {
+        yuv.toRGB[c][0] = static_cast<float>(yScale);
+        yuv.toRGB[c][1] = static_cast<float>(cb[c] * cScale);
+        yuv.toRGB[c][2] = static_cast<float>(cr[c] * cScale);
+        yuv.toRGB[c][3] = static_cast<float>(-yOffset - (cb[c] + cr[c]) * cOffset);
+    }
+
+    AVFrame* ref = av_frame_clone(frame);
+    if (!ref)
+        return false;
+    av_frame_free(&dst.yuvFrame);
+    dst.yuvFrame = ref;
+    dst.yuv = yuv;
+    dst.width = frame->width;
+    dst.height = frame->height;
+    return true;
+}
+
 int FrameConverter::OutputSize() const {
     return av_image_get_buffer_size(m_dstFmt, m_width, m_height, 1);
 }
 
-void FrameConverter::ScaleInto(AVFrame* frame, uint8_t* dst) {
+void FrameConverter::ScaleInto(const AVFrame* frame, uint8_t* dst) {
     // sws_scale reads four plane entries from both arrays, even for packed
     // output, so they must have four elements (unused ones zeroed).
     uint8_t* dstData[4] = { dst, nullptr, nullptr, nullptr };
@@ -109,14 +177,13 @@ void FrameConverter::ScaleInto(AVFrame* frame, uint8_t* dst) {
               dstData, dstLinesize);
 }
 
-void FrameConverter::EnsureContext(AVFrame* frame) {
+void FrameConverter::EnsureContext(const AVFrame* frame, VideoColorMode mode) {
     const int width = frame->width;
     const int height = frame->height;
     const AVPixelFormat srcFmt = static_cast<AVPixelFormat>(frame->format);
-    const int trc = frame->color_trc;
 
     if (m_swsCtx && m_width == width && m_height == height &&
-        m_srcFmt == srcFmt && m_srcTrc == trc &&
+        m_srcFmt == srcFmt && m_colorMode == mode &&
         m_srcColorSpace == frame->colorspace && m_srcRange == frame->color_range)
         return;
 
@@ -130,10 +197,9 @@ void FrameConverter::EnsureContext(AVFrame* frame) {
     m_width = width;
     m_height = height;
     m_srcFmt = srcFmt;
-    m_srcTrc = trc;
     m_srcColorSpace = frame->colorspace;
     m_srcRange = frame->color_range;
-    m_colorMode = ColorModeForTransfer(trc);
+    m_colorMode = mode;
 
     // Normalize deprecated JPEG-range formats to their standard equivalents.
     // The actual range is communicated via sws_setColorspaceDetails below.
@@ -174,13 +240,5 @@ void FrameConverter::EnsureContext(AVFrame* frame) {
         const int* table = sws_getCoefficients(SwsColorSpace(cs));
         sws_setColorspaceDetails(m_swsCtx, table, fullRange ? 1 : 0, table, 1,
                                  0, 1 << 16, 1 << 16);
-    }
-}
-
-void FrameConverter::FreeBuffer() {
-    if (m_buffer) {
-        av_free(m_buffer);
-        m_buffer = nullptr;
-        m_bufferSize = 0;
     }
 }

@@ -3,6 +3,7 @@
 #include "core/VideoDecoder.h"
 #include "core/AudioDecoder.h"
 #include "core/FrameConverter.h"
+#include "util/CommandLine.h"
 #include "util/Log.h"
 #include "util/FFmpegUtils.h"
 #include "util/Profiler.h"
@@ -66,12 +67,40 @@ bool Exporter::IsSameFile(const std::string& a, const std::string& b) {
     return !ec && same;  // ec when either doesn't exist → not the same file
 }
 
-bool Exporter::EnsureTonemap() {
+bool Exporter::EnsureVideoPass() {
     if (m_tonemap.IsReady())
         return true;
     if (!m_gpuDevice)
         return false;  // no GPU device available
     return m_tonemap.Init(m_gpuDevice);
+}
+
+bool Exporter::ConvertToRGBA(const AVFrame* frame, VideoColorMode mode,
+                             VideoColorPrimaries primaries, FrameConverter& fallback,
+                             uint8_t* dst, size_t dstPitch) {
+    PROFILE_SCOPE();
+    const bool gpu = EnsureVideoPass();
+    if (gpu && !CommandLine::Get().HasFlag("-cpuconvert") &&
+        VideoTexture::SupportsYUV(m_gpuDevice)) {
+        VideoFrame yuv;
+        if (FrameConverter::WrapYUV(frame, mode, yuv) &&
+            m_tonemap.RenderToBuffer(yuv, mode, primaries, m_settings.tonemapper, dst, dstPitch))
+            return true;
+    }
+
+    // Unsupported format, or the GPU pass failed (e.g. frame too big for it).
+    VideoFrame vf;
+    if (!fallback.ConvertInto(frame, mode, vf))
+        return false;
+    if (mode != VideoColorMode::SDR)
+        return gpu && m_tonemap.RenderToBuffer(vf, mode, primaries, m_settings.tonemapper,
+                                               dst, dstPitch);
+
+    // CPU-converted SDR is display-ready already.
+    const size_t rowBytes = static_cast<size_t>(vf.width) * 4;
+    for (int y = 0; y < vf.height; y++)
+        std::memcpy(dst + y * dstPitch, vf.data() + y * rowBytes, rowBytes);
+    return true;
 }
 
 void Exporter::ExportThread() {
@@ -83,7 +112,7 @@ void Exporter::ExportThread() {
     const uint32_t profSection = PROFILE_SECTION_ENTER(Profiler::kSectionJobs,
                                                        "Export: %d item(s)", totalItems);
 
-    // Release the tone-mapper's GPU resources (deferred-safe from this thread).
+    // Release the video pass's GPU resources (deferred-safe from this thread).
     // Must run on every exit path; called before every `return` below.
     auto finish = [&]() {
         m_tonemap.Shutdown();
@@ -1085,7 +1114,6 @@ bool Exporter::ExportSegmentGIF(const std::string& inputPath,
 
     int srcW = decoder.GetWidth();
     int srcH = decoder.GetHeight();
-    AVPixelFormat srcFmt = decoder.GetPixelFormat();
     AVRational srcTimeBase = demuxer.GetVideoTimeBase();
     double srcFps = demuxer.GetVideoFrameRate();
 
@@ -1096,28 +1124,16 @@ bool Exporter::ExportSegmentGIF(const std::string& inputPath,
     if (gifWidth <= 0) gifWidth = srcW;
     if (gifFps <= 0.0) gifFps = (srcFps > 0.0) ? srcFps : 15.0;
 
-    // Get color space info from codec params to avoid filter graph warnings
+    // Every frame is converted to RGBA the same way the viewport does it (HDR
+    // tone-mapped to SDR) before it enters the filter graph.
     AVCodecParameters* vpar = demuxer.GetVideoCodecParams();
-    AVColorSpace colorspace = vpar ? vpar->color_space : AVCOL_SPC_UNSPECIFIED;
-    AVColorRange colorrange = vpar ? vpar->color_range : AVCOL_RANGE_UNSPECIFIED;
-
-    // HDR sources can't be fed to the SDR palette filter as-is — they'd read
-    // washed-out. Tone-map each frame to SDR RGBA8 via the shader first, then
-    // feed RGBA into the graph. Detect HDR here and set up the tone-mapper.
     VideoColorMode colorMode = vpar ? FrameConverter::ColorModeForTransfer(vpar->color_trc)
                                     : VideoColorMode::SDR;
     VideoColorPrimaries colorPrimaries = vpar ? FrameConverter::PrimariesForTag(vpar->color_primaries)
                                               : VideoColorPrimaries::BT2020;
     const bool hdr = (colorMode != VideoColorMode::SDR);
-    // Same matrix for untagged files as the viewport uses, so colors match.
-    // RGB and palette sources (e.g. GIF) have no matrix; leave their tag alone.
-    const AVPixFmtDescriptor* srcDesc = av_pix_fmt_desc_get(srcFmt);
-    const bool srcIsYUV = srcDesc &&
-        !(srcDesc->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_PAL));
-    if (srcIsYUV)
-        colorspace = FrameConverter::ResolveColorSpace(colorspace, colorMode, srcW, srcH);
-    if (hdr && !EnsureTonemap()) {
-        m_progress.SetError("GIF: HDR export needs the GPU tone-mapper, which is unavailable");
+    if (hdr && !EnsureVideoPass()) {
+        m_progress.SetError("GIF: HDR export needs a GPU, which is unavailable");
         return false;
     }
 
@@ -1133,25 +1149,12 @@ bool Exporter::ExportSegmentGIF(const std::string& inputPath,
         return false;
     }
 
-    // Buffer source (include color space info to avoid filter warnings). For HDR
-    // we feed already-tone-mapped RGBA frames, so the source format is rgba and
-    // no colorspace metadata is needed.
     char bufSrcArgs[512];
-    if (hdr) {
-        snprintf(bufSrcArgs, sizeof(bufSrcArgs),
-                 "video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:frame_rate=%d/1",
-                 srcW, srcH, static_cast<int>(AV_PIX_FMT_RGBA),
-                 srcTimeBase.num, srcTimeBase.den,
-                 static_cast<int>(std::round(srcFps)));
-    } else {
-        snprintf(bufSrcArgs, sizeof(bufSrcArgs),
-                 "video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:frame_rate=%d/1"
-                 ":colorspace=%d:range=%d",
-                 srcW, srcH, static_cast<int>(srcFmt),
-                 srcTimeBase.num, srcTimeBase.den,
-                 static_cast<int>(std::round(srcFps)),
-                 static_cast<int>(colorspace), static_cast<int>(colorrange));
-    }
+    snprintf(bufSrcArgs, sizeof(bufSrcArgs),
+             "video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:frame_rate=%d/1",
+             srcW, srcH, static_cast<int>(AV_PIX_FMT_RGBA),
+             srcTimeBase.num, srcTimeBase.den,
+             static_cast<int>(std::round(srcFps)));
 
     AVFilterContext* bufSrcCtx = nullptr;
     AVFilterContext* bufSinkCtx = nullptr;
@@ -1197,8 +1200,6 @@ bool Exporter::ExportSegmentGIF(const std::string& inputPath,
     // that instant. eof_action=pass plus the out frame's stretched duration
     // makes the final slot emit the out frame.
     char filterDesc[512];
-    // scale converts to RGB with the source's own matrix (HDR frames arrive as
-    // tone-mapped RGBA already), so no further colorspace step is needed.
     snprintf(filterDesc, sizeof(filterDesc),
              "fps=fps=%.4f:round=up:eof_action=pass,scale=%d:%d:flags=lanczos,format=rgb24,"
              "split[a][b];"
@@ -1301,10 +1302,7 @@ bool Exporter::ExportSegmentGIF(const std::string& inputPath,
     AVFrame* filtFrame = av_frame_alloc();
     AVPacket* encPkt = av_packet_alloc();
 
-    // HDR only: converts each decoded frame to packed 10-bit, then the shader
-    // tone-maps it to the SDR RGBA8 that gets fed into the (rgba) filter graph.
-    FrameConverter gifConv;
-    std::vector<uint8_t> tmRGBA;
+    FrameConverter gifConv;  // for formats the GPU pass can't read
 
     int videoIdx = demuxer.GetVideoStreamIndex();
     double segStartSec = static_cast<double>(sf.inPts) * av_q2d(srcTimeBase);
@@ -1378,42 +1376,25 @@ bool Exporter::ExportSegmentGIF(const std::string& inputPath,
         // timestamps are regenerated anyway.
         frame->pts = pts - sf.inPts;
 
-        if (hdr) {
-            // Tone-map the HDR frame to SDR RGBA8, wrap it in an rgba AVFrame
-            // (keeping the source pts/time_base), and feed that to the graph.
-            const uint8_t* packed = gifConv.Convert(frame);
-            if (!packed || !m_tonemap.RenderToBuffer(packed, gifConv.GetWidth(),
-                                                     gifConv.GetHeight(), colorMode,
-                                                     colorPrimaries, m_settings.tonemapper,
-                                                     tmRGBA)) {
-                m_progress.SetError("GIF: HDR tone-map failed");
-                return -1;
-            }
-            AVFrame* rgbaFrame = av_frame_alloc();
-            rgbaFrame->format = AV_PIX_FMT_RGBA;
-            rgbaFrame->width = gifConv.GetWidth();
-            rgbaFrame->height = gifConv.GetHeight();
-            if (av_frame_get_buffer(rgbaFrame, 0) < 0) {
-                av_frame_free(&rgbaFrame);
-                m_progress.SetError("GIF: Failed to alloc RGBA frame");
-                return -1;
-            }
-            for (int y = 0; y < rgbaFrame->height; y++) {
-                memcpy(rgbaFrame->data[0] + static_cast<size_t>(y) * rgbaFrame->linesize[0],
-                       tmRGBA.data() + static_cast<size_t>(y) * rgbaFrame->width * 4,
-                       static_cast<size_t>(rgbaFrame->width) * 4);
-            }
-            rgbaFrame->pts = frame->pts;
-            rgbaFrame->duration = frame->duration;
-            ret = av_buffersrc_add_frame_flags(bufSrcCtx, rgbaFrame, AV_BUFFERSRC_FLAG_KEEP_REF);
+        AVFrame* rgbaFrame = av_frame_alloc();
+        rgbaFrame->format = AV_PIX_FMT_RGBA;
+        rgbaFrame->width = frame->width;
+        rgbaFrame->height = frame->height;
+        if (av_frame_get_buffer(rgbaFrame, 0) < 0) {
             av_frame_free(&rgbaFrame);
-        } else {
-            // Must agree with the buffer source's colorspace argument.
-            if (srcIsYUV)
-                frame->colorspace = FrameConverter::ResolveColorSpace(
-                    frame->colorspace, colorMode, frame->width, frame->height);
-            ret = av_buffersrc_add_frame(bufSrcCtx, frame);
+            m_progress.SetError("GIF: Failed to alloc RGBA frame");
+            return -1;
         }
+        if (!ConvertToRGBA(frame, colorMode, colorPrimaries, gifConv, rgbaFrame->data[0],
+                           static_cast<size_t>(rgbaFrame->linesize[0]))) {
+            av_frame_free(&rgbaFrame);
+            m_progress.SetError("GIF: Frame conversion failed");
+            return -1;
+        }
+        rgbaFrame->pts = frame->pts;
+        rgbaFrame->duration = frame->duration;
+        ret = av_buffersrc_add_frame(bufSrcCtx, rgbaFrame);
+        av_frame_free(&rgbaFrame);
         if (ret < 0) {
             m_progress.SetError("GIF: Failed to feed filter: " + ff::ErrorString(ret));
             return -1;
@@ -1605,39 +1586,30 @@ bool Exporter::ExportFramePNG(const std::string& inputPath,
                  static_cast<double>(pts) * av_q2d(tb), found ? "" : " (last frame)");
     }
 
-    FrameConverter conv;
-    const uint8_t* rgba = conv.Convert(captured);
-    int W = conv.GetWidth();
-    int H = conv.GetHeight();
-
-    if (!rgba || W <= 0 || H <= 0) {
+    const VideoColorMode colorMode = FrameConverter::ColorModeForTransfer(vparams->color_trc);
+    if (colorMode != VideoColorMode::SDR && !EnsureVideoPass()) {
         av_frame_free(&captured);
+        m_progress.SetError("HDR frame export needs a GPU, which is unavailable");
+        return false;
+    }
+    const int W = captured->width;
+    const int H = captured->height;
+    FrameConverter conv;  // for formats the GPU pass can't read
+    std::vector<uint8_t> rgba(static_cast<size_t>(W) * H * 4);
+    const bool converted =
+        ConvertToRGBA(captured, colorMode, FrameConverter::PrimariesForTag(vparams->color_primaries),
+                      conv, rgba.data(), static_cast<size_t>(W) * 4);
+    av_frame_free(&captured);
+    if (!converted) {
         m_progress.SetError("Frame conversion failed");
         return false;
     }
 
-    // HDR frames come back as 10-bit packed X2BGR10LE, which stb would misread
-    // as 8-bit RGBA. Tone-map them to SDR RGBA8 through the same shader the
-    // display uses. Requires the shared GPU device.
-    std::vector<uint8_t> tonemapped;
-    if (conv.GetColorMode() != VideoColorMode::SDR) {
-        if (!EnsureTonemap()) {
-            av_frame_free(&captured);
-            m_progress.SetError("HDR frame export needs the GPU tone-mapper, which is unavailable");
-            return false;
-        }
-        VideoColorPrimaries prim = FrameConverter::PrimariesForTag(vparams->color_primaries);
-        if (!m_tonemap.RenderToBuffer(rgba, W, H, conv.GetColorMode(), prim,
-                                      m_settings.tonemapper, tonemapped)) {
-            av_frame_free(&captured);
-            m_progress.SetError("HDR tone-map failed for frame export");
-            return false;
-        }
-        rgba = tonemapped.data();
+    int ok;
+    {
+        PROFILE_SCOPE_N("PNG::Write");
+        ok = stbi_write_png(outputPath.c_str(), W, H, 4, rgba.data(), W * 4);
     }
-
-    int ok = stbi_write_png(outputPath.c_str(), W, H, 4, rgba, W * 4);
-    av_frame_free(&captured);
 
     if (!ok) {
         m_progress.SetError("Failed to write PNG: " + outputPath);

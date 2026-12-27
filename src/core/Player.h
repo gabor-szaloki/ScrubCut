@@ -43,8 +43,14 @@ public:
     void SeekRelative(double deltaSec);
     void StepFrame(int direction); // +1 forward, -1 backward
 
-    // Called from the main thread each render frame.
-    bool TryGetVideoFrame(const uint8_t** outRGBA, int* outWidth, int* outHeight);
+    // Called from the main thread each render frame. Returns the newly due
+    // frame, or nullptr if the displayed one stays. Valid until the next call
+    // that returns a frame, or Close().
+    const VideoFrame* TryGetVideoFrame();
+
+    // Whether frames may be handed out as YUV for the renderer to convert
+    // (default), or always as RGB converted on the CPU. Call before Open().
+    void SetYUVOutput(bool enabled) { m_yuvOutput = enabled; }
 
     // Called from the main thread each frame. Handles post-seek resume.
     void PollSeekComplete();
@@ -155,22 +161,26 @@ private:
     // cycle assumes no concurrent consumer.
     void FilterAudioQueueBefore(double cutoffSec);
 
-    // Recycling pool for converted-frame buffers (full-res 4 B/px, so worth
+    // Wrap a decoded frame for display: a reference to its YUV planes when the
+    // GPU can convert them, else CPU-converted RGB in a pooled buffer.
+    VideoFramePtr PrepareFrame(FrameConverter& conv, AVFrame* frame);
+    bool m_yuvOutput = true;  // set only while no file is open
+
+    // Recycling pool for CPU-converted frame buffers (full-res 4 B/px, so worth
     // reusing). A frame is free for reuse when the pool holds the only
     // reference. Shared between ConvertThread (playing), the seek thread's
     // cache maintenance, and the sync decode paths (parked), hence the mutex.
-    ConvertedFramePtr AcquirePooledFrame();
-    ConvertedFramePtr ConvertToPooledFrame(FrameConverter& conv, AVFrame* frame);
-    std::vector<ConvertedFramePtr> m_framePool;
+    VideoFramePtr AcquirePooledFrame();
+    std::vector<VideoFramePtr> m_framePool;
     std::mutex m_framePoolMutex;
 
     // Staged-frame handoff: the sync decode/step paths (main or seek thread)
     // stage one frame; TryGetVideoFrame (main thread) consumes it. The mutex
     // makes the shared_ptr handoff safe across those threads.
-    bool StageFrame(ConvertedFramePtr frame, bool putInCache);
-    ConvertedFramePtr TakeStagedFrame();
+    bool StageFrame(VideoFramePtr frame, bool putInCache);
+    VideoFramePtr TakeStagedFrame();
     void ClearStagedFrame();
-    ConvertedFramePtr m_stagedFrame;
+    VideoFramePtr m_stagedFrame;
     std::mutex m_stagedFrameMutex;
 
     // Seek to targetSec, then synchronously decode forward to the target frame.
@@ -335,7 +345,7 @@ private:
 
     // Currently displayed frame — keeps the buffer TryGetVideoFrame handed to
     // the renderer alive until the next frame replaces it. Main thread only.
-    ConvertedFramePtr m_displayedFrame;
+    VideoFramePtr m_displayedFrame;
 
     // ConvertThread skips frames whose content time is before this (they'd
     // be dropped by TryGetVideoFrame's catch-up anyway). Updated

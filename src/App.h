@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ui/UIManager.h"
+#include "ui/VideoTexture.h"
 #include "ui/VideoTonemap.h"
 #include "core/Player.h"
 #include "core/SegmentManager.h"
@@ -167,8 +168,11 @@ private:
     // View menus; idSuffix keeps the ImGui IDs distinct between the two.
     void SubtitleSizeControl(const char* idSuffix);
 
-    void CreateVideoTexture(int width, int height);
-    void UploadFrame(const uint8_t* rgba, int width, int height);
+    // Set up the GPU video pass on first use. Returns false if it's unavailable
+    // (doesn't retry).
+    bool EnsureVideoPass();
+    // Run the uploaded frame through the GPU video pass into m_displayTexture.
+    void ProcessVideoFrame();
     void SetFullscreen(bool fullscreen);
     void RestoreFloatingWindowSnapshots();
     // Ensure m_sceneTarget matches the swapchain size (recreated on resize).
@@ -344,10 +348,9 @@ private:
     std::string m_currentFilePath;
 
     // Display
-    SDL_GPUTexture* m_videoTexture = nullptr;    // source frame (RGBA8 for SDR, R10G10B10A2 for HDR)
-    SDL_GPUTexture* m_displayTexture = nullptr;  // texture ImGui composites: == m_videoTexture for
-                                                 // SDR, the tone-mapper's SDR output for HDR
-    SDL_GPUTransferBuffer* m_frameTransfer = nullptr;  // persistent upload staging for video frames
+    VideoTexture m_videoTexture;                 // current source frame (YUV planes or RGB)
+    SDL_GPUTexture* m_displayTexture = nullptr;  // texture ImGui composites: the video pass's
+                                                 // output, or the source itself for SDR RGB
     // Offscreen scene target the whole UI renders into, composited to the
     // (write-only) swapchain each frame — needed for F12 screenshots, keeps
     // the ImGui pipeline format independent of the swapchain format, and is
@@ -382,7 +385,7 @@ private:
     int m_videoWidth = 0;
     int m_videoHeight = 0;
     VideoColorMode m_videoColorMode = VideoColorMode::SDR;
-    VideoTonemap m_tonemap;          // tone-map / HDR-passthrough pass (HDR videos only, lazy init)
+    VideoTonemap m_tonemap;          // YUV -> RGB / tone-map / HDR-passthrough pass (lazy init)
     // Selected HDR->SDR tone-mapping operator (View > HDR, persisted in prefs).
     Tonemapper m_tonemapper = Tonemapper::Uncharted2;
     // State last applied to m_displayTexture, so a change while paused (no new
