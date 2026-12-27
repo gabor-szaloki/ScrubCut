@@ -107,8 +107,10 @@ void Exporter::ExportThread() {
     };
     // The export folder may be a typed-in custom path that doesn't exist yet.
     std::filesystem::path outDir = std::filesystem::u8path(m_settings.outputPath).parent_path();
+    // Empty for a bare file name (headless exports), i.e. the current directory.
     std::error_code dirEc;
-    std::filesystem::create_directories(outDir, dirEc);
+    if (!outDir.empty())
+        std::filesystem::create_directories(outDir, dirEc);
     if (dirEc) {
         m_progress.SetError("Failed to create output folder: " + outDir.u8string() +
                             " (" + dirEc.message() + ")");
