@@ -1195,25 +1195,14 @@ bool Exporter::ExportSegmentGIF(const std::string& inputPath,
     // that instant. eof_action=pass plus the out frame's stretched duration
     // makes the final slot emit the out frame.
     char filterDesc[512];
-    if (hdr) {
-        // HDR frames arrive already tone-mapped to sRGB BT.709 RGBA, so the
-        // colorspace conversion is skipped — just resample, scale, and palettize.
-        snprintf(filterDesc, sizeof(filterDesc),
-                 "fps=fps=%.4f:round=up:eof_action=pass,scale=%d:%d:flags=lanczos,format=rgb24,"
-                 "split[a][b];"
-                 "[a]palettegen=stats_mode=full[p];"
-                 "[b][p]paletteuse=dither=bayer:bayer_scale=3",
-                 srcSampleFps, gifWidth, outH);
-    } else {
-        snprintf(filterDesc, sizeof(filterDesc),
-                 "fps=fps=%.4f:round=up:eof_action=pass,scale=%d:%d:flags=lanczos,"
-                 "format=rgb24,colorspace=all=bt709:iall=bt709:fast=1,"
-                 "setparams=colorspace=bt709:color_primaries=bt709:color_trc=iec61966-2-1,"
-                 "split[a][b];"
-                 "[a]palettegen=stats_mode=full[p];"
-                 "[b][p]paletteuse=dither=bayer:bayer_scale=3",
-                 srcSampleFps, gifWidth, outH);
-    }
+    // scale converts to RGB with the source's own matrix (HDR frames arrive as
+    // tone-mapped RGBA already), so no further colorspace step is needed.
+    snprintf(filterDesc, sizeof(filterDesc),
+             "fps=fps=%.4f:round=up:eof_action=pass,scale=%d:%d:flags=lanczos,format=rgb24,"
+             "split[a][b];"
+             "[a]palettegen=stats_mode=full[p];"
+             "[b][p]paletteuse=dither=bayer:bayer_scale=3",
+             srcSampleFps, gifWidth, outH);
 
     ret = avfilter_graph_parse_ptr(filterGraph, filterDesc, &inputs, &outputs, nullptr);
     avfilter_inout_free(&inputs);
