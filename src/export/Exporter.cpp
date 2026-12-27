@@ -884,8 +884,8 @@ bool Exporter::ExportSegmentStreamCopy(const std::string& inputPath,
     // flow through with negative PTS; MP4/MOV muxers turn that into an edit
     // list so playback starts exactly on the in frame. MKV has no equivalent,
     // so the pre-roll plays as leading content there.
-    // User seconds map 1:1 to raw pts seconds (the Player's clock is
-    // `frame->pts * tb`, no start_time subtraction).
+    // User seconds map 1:1 to pts seconds as the Demuxer hands them out, like
+    // the Player's clock.
     // videoEndPts is the last video packet kept (inclusive); the segment ends
     // where that frame's display ends (videoEndTs), which is where audio and
     // subtitles cut.

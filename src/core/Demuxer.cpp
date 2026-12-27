@@ -39,6 +39,7 @@ bool Demuxer::Open(const std::string& path, const char* purpose) {
     m_isProgramStream = (format == "mpeg");
     m_seeksBetweenKeyframes = (format == "mpegts" || m_isProgramStream);
     m_noKeyframeBefore = INT64_MIN;
+    m_timelineStart = TimelineStart(m_fmtCtx);
 
     if (purpose) {
         // Secondary open of a file whose details the main open already logged.
@@ -60,11 +61,27 @@ void Demuxer::Close() {
     }
     m_videoStreamIdx = -1;
     m_audioStreamIdx = -1;
+    m_timelineStart = 0;
 }
 
 int Demuxer::ReadPacket(AVPacket* pkt) {
     PROFILE_SCOPE();
-    return av_read_frame(m_fmtCtx, pkt);
+    int ret = av_read_frame(m_fmtCtx, pkt);
+    if (ret >= 0 && m_timelineStart != 0) {
+        const int64_t start = av_rescale_q(m_timelineStart, AV_TIME_BASE_Q,
+                                           m_fmtCtx->streams[pkt->stream_index]->time_base);
+        if (pkt->pts != AV_NOPTS_VALUE) pkt->pts -= start;
+        if (pkt->dts != AV_NOPTS_VALUE) pkt->dts -= start;
+    }
+    return ret;
+}
+
+int64_t Demuxer::TimelineStart(const AVFormatContext* fmt) {
+    // Only where FFmpeg is known to count the duration from the first timestamp.
+    // Others vary, even per file (MKV, fragmented MP4 and live FLV count from 0).
+    const std::string format = fmt->iformat->name;
+    const bool relative = (format == "mpegts" || format == "mpeg" || format == "hls");
+    return (relative && fmt->start_time != AV_NOPTS_VALUE) ? fmt->start_time : 0;
 }
 
 bool Demuxer::Seek(double seconds) {
@@ -73,7 +90,8 @@ bool Demuxer::Seek(double seconds) {
         return false;
 
     AVRational tb = GetVideoTimeBase();
-    int64_t ts = static_cast<int64_t>(seconds / av_q2d(tb));
+    int64_t ts = static_cast<int64_t>(seconds / av_q2d(tb)) +
+                 av_rescale_q(m_timelineStart, AV_TIME_BASE_Q, tb);
 
     if (m_seeksBetweenKeyframes)
         ts = FindKeyframeBefore(ts);

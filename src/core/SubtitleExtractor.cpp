@@ -1,4 +1,5 @@
 #include "core/SubtitleExtractor.h"
+#include "core/Demuxer.h"
 #include "util/Log.h"
 #include "util/Profiler.h"
 
@@ -246,6 +247,11 @@ void SubtitleExtractor::Worker(std::string path, int streamIndex) {
     const bool bitmapTrack = desc && (desc->props & AV_CODEC_PROP_BITMAP_SUB);
     constexpr double kOpenEndedSec = 10.0; // cap for a final cue nothing clears
 
+    // Same timeline as the Player's. External files (no stream index) have
+    // their own, which already starts at the video's 0.
+    const double timelineStart = (streamIndex >= 0)
+        ? static_cast<double>(Demuxer::TimelineStart(fmt)) / AV_TIME_BASE : 0.0;
+
     std::vector<SubtitleEvent> events;
     AVPacket* pkt = av_packet_alloc();
 
@@ -257,7 +263,7 @@ void SubtitleExtractor::Worker(std::string path, int streamIndex) {
         AVSubtitle sub;
         int got = 0;
         int ret = avcodec_decode_subtitle2(ctx, &sub, &got, pkt);
-        double pktSec = (pkt->pts != AV_NOPTS_VALUE) ? pkt->pts * av_q2d(tb) : 0.0;
+        double pktSec = (pkt->pts != AV_NOPTS_VALUE) ? pkt->pts * av_q2d(tb) - timelineStart : 0.0;
         double pktDur = pkt->duration > 0 ? pkt->duration * av_q2d(tb) : 0.0;
         av_packet_unref(pkt);
         if (ret < 0 || !got) { if (got) avsubtitle_free(&sub); continue; }

@@ -18,7 +18,14 @@ public:
     void Close();
 
     // Read the next packet. Returns 0 on success, AVERROR_EOF at end, or negative error.
+    // Timestamps are on our timeline (see TimelineStart), as are Seek's.
     int ReadPacket(AVPacket* pkt);
+
+    // Where the timeline's 0 is in the file's own timestamps, in AV_TIME_BASE
+    // units. Recordings can start anywhere (hours in, for broadcasts) while
+    // their duration counts from there, so the end would be out of reach.
+    // 0 for formats that don't have that problem.
+    static int64_t TimelineStart(const AVFormatContext* fmt);
 
     // Seek to the given timestamp (in seconds). Seeks to the keyframe at or before the target.
     bool Seek(double seconds);
@@ -49,6 +56,7 @@ private:
     AVFormatContext* m_fmtCtx = nullptr;
     int m_videoStreamIdx = -1;
     int m_audioStreamIdx = -1;
+    int64_t m_timelineStart = 0;  // see TimelineStart
     // MPEG-TS/PS have no index: FFmpeg seeks to whatever packet is nearest, and
     // decoding would then only start at the next keyframe, past the target.
     bool m_seeksBetweenKeyframes = false;

@@ -157,8 +157,8 @@ Shortcuts are grouped the same way as the in-app help panel (press **?**).
 | `-cpuconvert`    | Convert video colors on the CPU instead of the GPU, to rule out GPU issues when colors look wrong. |
 | `-gpudebug` / `-nogpudebug` | Force GPU API validation on or off (default: on in debug builds, off in release). |
 | `-resetlayout`   | Reset the docked panel layout to defaults                       |
-| `-export-segment <startSec> <endSec> <input> [outputBase] [-gif] [-speed <x>]` | Headless export of a single segment; no UI. Defaults `outputBase` to the input's directory and stem. Output is `<outputBase>_001.<input_ext>` (or `.gif`). |
-| `-export-frame <timeSec> <input> [outputBase]` | Headless PNG export of the frame shown at `timeSec`; no UI. Defaults `outputBase` like `-export-segment`. Output is `<outputBase>_001.png`. |
+| `-export-segment <startSec> <endSec> <input> [outputBase] [-gif] [-speed <x>]` | Headless export of a single segment; no UI. Times are in seconds on the app's timeline. Defaults `outputBase` to the input's directory and stem. Output is `<outputBase>_001.<input_ext>` (or `.gif`). |
+| `-export-frame <timeSec> <input> [outputBase]` | Headless PNG export of the frame shown at `timeSec` on the app's timeline; no UI. Defaults `outputBase` like `-export-segment`. Output is `<outputBase>_001.png`. |
 
 ## Tech stack
 
