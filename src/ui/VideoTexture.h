@@ -25,7 +25,7 @@ public:
 
     // Upload a frame on its own command buffer. In-order submission makes it
     // visible to passes submitted later. Returns false on failure.
-    bool Upload(SDL_GPUDevice* device, const VideoFrame& frame, VideoColorMode mode);
+    bool Upload(SDL_GPUDevice* device, const VideoFrame& frame);
     void Release(SDL_GPUDevice* device);
 
     // Empty until the first Upload() after creation / Release().

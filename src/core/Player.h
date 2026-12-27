@@ -75,9 +75,9 @@ public:
     double GetFrameDuration() const;
     int GetVideoWidth() const { return m_videoDecoder.GetWidth(); }
     int GetVideoHeight() const { return m_videoDecoder.GetHeight(); }
-    // Color mode of the open video (SDR / HDR PQ / HDR HLG), derived from the
-    // stream's transfer characteristic at Open(). Drives texture format + GPU
-    // tone-mapping in App.
+    // Color mode of the displayed frame (SDR / HDR PQ / HDR HLG), or the
+    // stream's until the first one. Can change during playback. Drives GPU
+    // tone-mapping and HDR output in App.
     VideoColorMode GetVideoColorMode() const { return m_videoColorMode; }
     // Source gamut, for the tone-map shader's gamut->BT.709 conversion.
     VideoColorPrimaries GetVideoColorPrimaries() const { return m_videoColorPrimaries; }
@@ -160,6 +160,10 @@ private:
     // be parked and the audio queue's interrupt cleared — the pop/re-push
     // cycle assumes no concurrent consumer.
     void FilterAudioQueueBefore(double cutoffSec);
+
+    // Make `frame` the displayed one and take over its color.
+    const VideoFrame* DisplayFrame(VideoFramePtr frame);
+    void SetVideoColor(const VideoColorTags& tags);
 
     // Wrap a decoded frame for display: a reference to its YUV planes when the
     // GPU can convert them, else CPU-converted RGB in a pooled buffer.
@@ -303,6 +307,9 @@ private:
     std::atomic<bool> m_eof{false};
     bool m_hasMedia = false;
     bool m_hasAudio = false;
+    VideoColorTags m_streamColor;  // fixed while open; read by the workers
+    // Color of the displayed frame (main thread only).
+    VideoColorTags m_videoColorTags;
     VideoColorMode m_videoColorMode = VideoColorMode::SDR;
     VideoColorPrimaries m_videoColorPrimaries = VideoColorPrimaries::BT2020;
     std::string m_videoColorSpaceLabel;

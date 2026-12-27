@@ -52,8 +52,7 @@ public:
     // per row, top row first) — the export path. Same upload and shader as the
     // display (HDR is tone-mapped for SDR output), so exports match it. Returns
     // false if not ready or on error. Blocks until the GPU finishes.
-    bool RenderToBuffer(const VideoFrame& frame, VideoColorMode mode,
-                        VideoColorPrimaries primaries, Tonemapper tonemapper,
+    bool RenderToBuffer(const VideoFrame& frame, Tonemapper tonemapper,
                         uint8_t* dst, size_t dstPitch);
 
 private:

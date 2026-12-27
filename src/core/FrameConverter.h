@@ -19,9 +19,8 @@ public:
     // Convert an AVFrame to 4-byte-per-pixel RGB in a caller-owned VideoFrame
     // (resized, width/height filled in; pts is the caller's business).
     //
-    // `mode` is the stream's, not the frame's own transfer tag (they can differ,
-    // e.g. HEVC with an alternative-transfer SEI): it decides the output format,
-    // so it must be the mode whoever uses `dst` goes by.
+    // `stream` supplies the color tags the frame itself doesn't have; the result
+    // is stored in `dst` and decides the output format.
     //
     // For SDR the output is 8-bit RGBA in sRGB, ready to display as-is.
     // For HDR (PQ/HLG transfer) the output is 10-bit-per-channel packed
@@ -29,13 +28,13 @@ public:
     // cache and texture upload stay the same size); the transfer function and the
     // source primaries (BT.2020 or P3) are left intact for the GPU tone-mapper to
     // decode at draw time.
-    bool ConvertInto(const AVFrame* frame, VideoColorMode mode, VideoFrame& dst);
+    bool ConvertInto(const AVFrame* frame, const VideoColorTags& stream, VideoFrame& dst);
 
     // Reference `frame`'s planes from `dst` without converting, and work out how
     // the GPU should convert them. Returns false (leaving `dst` alone) for
     // formats the GPU pass doesn't handle: RGB, gray, alpha, packed YUV,
     // big-endian — use ConvertInto for those.
-    static bool WrapYUV(const AVFrame* frame, VideoColorMode mode, VideoFrame& dst);
+    static bool WrapYUV(const AVFrame* frame, const VideoColorTags& stream, VideoFrame& dst);
 
     // Map an FFmpeg transfer characteristic to a VideoColorMode. Shared so the
     // Player can report a file's color mode before the first frame is converted.
@@ -52,6 +51,7 @@ public:
                                           int width, int height);
 
 private:
+    static void SetColor(const AVFrame* frame, const VideoColorTags& stream, VideoFrame& dst);
     void EnsureContext(const AVFrame* frame, VideoColorMode mode);
     int OutputSize() const;                       // bytes for the current context
     void ScaleInto(const AVFrame* frame, uint8_t* dst); // shared sws_scale core

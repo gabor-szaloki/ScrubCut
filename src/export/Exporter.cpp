@@ -75,26 +75,31 @@ bool Exporter::EnsureVideoPass() {
     return m_tonemap.Init(m_gpuDevice);
 }
 
-bool Exporter::ConvertToRGBA(const AVFrame* frame, VideoColorMode mode,
-                             VideoColorPrimaries primaries, FrameConverter& fallback,
-                             uint8_t* dst, size_t dstPitch) {
+bool Exporter::ConvertToRGBA(const AVFrame* frame, const VideoColorTags& stream,
+                             FrameConverter& fallback, uint8_t* dst, size_t dstPitch) {
     PROFILE_SCOPE();
     const bool gpu = EnsureVideoPass();
     if (gpu && !CommandLine::Get().HasFlag("-cpuconvert") &&
         VideoTexture::SupportsYUV(m_gpuDevice)) {
         VideoFrame yuv;
-        if (FrameConverter::WrapYUV(frame, mode, yuv) &&
-            m_tonemap.RenderToBuffer(yuv, mode, primaries, m_settings.tonemapper, dst, dstPitch))
+        if (FrameConverter::WrapYUV(frame, stream, yuv) &&
+            m_tonemap.RenderToBuffer(yuv, m_settings.tonemapper, dst, dstPitch))
             return true;
     }
 
     // Unsupported format, or the GPU pass failed (e.g. frame too big for it).
     VideoFrame vf;
-    if (!fallback.ConvertInto(frame, mode, vf))
+    if (!fallback.ConvertInto(frame, stream, vf)) {
+        m_progress.SetError("Frame conversion failed");
         return false;
-    if (mode != VideoColorMode::SDR)
-        return gpu && m_tonemap.RenderToBuffer(vf, mode, primaries, m_settings.tonemapper,
-                                               dst, dstPitch);
+    }
+    if (vf.colorMode != VideoColorMode::SDR) {
+        if (gpu && m_tonemap.RenderToBuffer(vf, m_settings.tonemapper, dst, dstPitch))
+            return true;
+        m_progress.SetError(gpu ? "HDR tone-mapping failed"
+                                : "HDR export needs a GPU, which is unavailable");
+        return false;
+    }
 
     // CPU-converted SDR is display-ready already.
     const size_t rowBytes = static_cast<size_t>(vf.width) * 4;
@@ -1127,12 +1132,11 @@ bool Exporter::ExportSegmentGIF(const std::string& inputPath,
     // Every frame is converted to RGBA the same way the viewport does it (HDR
     // tone-mapped to SDR) before it enters the filter graph.
     AVCodecParameters* vpar = demuxer.GetVideoCodecParams();
-    VideoColorMode colorMode = vpar ? FrameConverter::ColorModeForTransfer(vpar->color_trc)
-                                    : VideoColorMode::SDR;
-    VideoColorPrimaries colorPrimaries = vpar ? FrameConverter::PrimariesForTag(vpar->color_primaries)
-                                              : VideoColorPrimaries::BT2020;
-    const bool hdr = (colorMode != VideoColorMode::SDR);
-    if (hdr && !EnsureVideoPass()) {
+    VideoColorTags streamColor;
+    if (vpar) streamColor = {vpar->color_trc, vpar->color_primaries};
+    // Fail before creating the file (frames can still turn out HDR later).
+    if (FrameConverter::ColorModeForTransfer(streamColor.transfer) != VideoColorMode::SDR &&
+        !EnsureVideoPass()) {
         m_progress.SetError("GIF: HDR export needs a GPU, which is unavailable");
         return false;
     }
@@ -1385,10 +1389,9 @@ bool Exporter::ExportSegmentGIF(const std::string& inputPath,
             m_progress.SetError("GIF: Failed to alloc RGBA frame");
             return -1;
         }
-        if (!ConvertToRGBA(frame, colorMode, colorPrimaries, gifConv, rgbaFrame->data[0],
+        if (!ConvertToRGBA(frame, streamColor, gifConv, rgbaFrame->data[0],
                            static_cast<size_t>(rgbaFrame->linesize[0]))) {
             av_frame_free(&rgbaFrame);
-            m_progress.SetError("GIF: Frame conversion failed");
             return -1;
         }
         rgbaFrame->pts = frame->pts;
@@ -1586,24 +1589,16 @@ bool Exporter::ExportFramePNG(const std::string& inputPath,
                  static_cast<double>(pts) * av_q2d(tb), found ? "" : " (last frame)");
     }
 
-    const VideoColorMode colorMode = FrameConverter::ColorModeForTransfer(vparams->color_trc);
-    if (colorMode != VideoColorMode::SDR && !EnsureVideoPass()) {
-        av_frame_free(&captured);
-        m_progress.SetError("HDR frame export needs a GPU, which is unavailable");
-        return false;
-    }
     const int W = captured->width;
     const int H = captured->height;
     FrameConverter conv;  // for formats the GPU pass can't read
     std::vector<uint8_t> rgba(static_cast<size_t>(W) * H * 4);
     const bool converted =
-        ConvertToRGBA(captured, colorMode, FrameConverter::PrimariesForTag(vparams->color_primaries),
-                      conv, rgba.data(), static_cast<size_t>(W) * 4);
+        ConvertToRGBA(captured, {vparams->color_trc, vparams->color_primaries}, conv,
+                      rgba.data(), static_cast<size_t>(W) * 4);
     av_frame_free(&captured);
-    if (!converted) {
-        m_progress.SetError("Frame conversion failed");
-        return false;
-    }
+    if (!converted)
+        return false;  // error already set
 
     int ok;
     {

@@ -232,13 +232,13 @@ SDL_GPUTexture* VideoTonemap::Process(const VideoSource& src, VideoColorMode mod
     return m_outTex;
 }
 
-bool VideoTonemap::RenderToBuffer(const VideoFrame& frame, VideoColorMode mode,
-                                  VideoColorPrimaries primaries, Tonemapper tonemapper,
+bool VideoTonemap::RenderToBuffer(const VideoFrame& frame, Tonemapper tonemapper,
                                   uint8_t* dst, size_t dstPitch) {
     PROFILE_SCOPE();
-    if (!m_ready || !dst || !m_upload.Upload(m_device, frame, mode))
+    if (!m_ready || !dst || !m_upload.Upload(m_device, frame))
         return false;
-    SDL_GPUTexture* result = Process(m_upload.Source(), mode, primaries, tonemapper);
+    SDL_GPUTexture* result = Process(m_upload.Source(), frame.colorMode, frame.colorPrimaries,
+                                     tonemapper);
     if (!result)
         return false;
 

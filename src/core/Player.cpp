@@ -80,26 +80,11 @@ bool Player::Open(const std::string& path) {
     if (!m_videoDecoder.Open(m_demuxer.GetVideoCodecParams()))
         return false;
 
-    // Determine HDR vs SDR from the stream's transfer characteristic so the
-    // renderer can pick the right texture format before the first frame lands.
-    if (AVCodecParameters* vpar = m_demuxer.GetVideoCodecParams()) {
-        m_videoColorMode = FrameConverter::ColorModeForTransfer(vpar->color_trc);
-        m_videoColorPrimaries = FrameConverter::PrimariesForTag(vpar->color_primaries);
-
-        // Build the timeline colorspace label: "<primaries>[ <transfer>] (<tag>)".
-        // Primaries are always present (Unknown if unspecified). The transfer is
-        // appended when known and not already named by the primaries, so e.g.
-        // BT.709 primaries + BT.709 transfer reads "BT.709 (SDR)" rather than
-        // doubling up, while BT.709 + sRGB stays "BT.709 sRGB (SDR)".
-        const char* prim = PrimariesLabel(vpar->color_primaries);
-        const char* trc = TransferLabel(vpar->color_trc);
-        std::string label = prim;
-        if (trc[0] != '\0' && label != trc)
-            label += std::string(" ") + trc;
-        const bool hdr = (m_videoColorMode != VideoColorMode::SDR);
-        label += hdr ? " (HDR)" : " (SDR)";
-        m_videoColorSpaceLabel = std::move(label);
-    }
+    // Go by the stream's color tags until the first frame lands with its own.
+    m_streamColor = {};
+    if (AVCodecParameters* vpar = m_demuxer.GetVideoCodecParams())
+        m_streamColor = {vpar->color_trc, vpar->color_primaries};
+    SetVideoColor(m_streamColor);
 
     m_chapters.clear();
     m_audioTracks.clear();
@@ -303,6 +288,8 @@ void Player::Close() {
 
     m_hasMedia = false;
     m_hasAudio = false;
+    m_streamColor = {};
+    m_videoColorTags = {};
     m_videoColorMode = VideoColorMode::SDR;
     m_videoColorPrimaries = VideoColorPrimaries::BT2020;
     m_videoColorSpaceLabel.clear();
@@ -906,12 +893,12 @@ VideoFramePtr Player::PrepareFrame(FrameConverter& conv, AVFrame* frame) {
         // Not pooled: the planes belong to the decoder's own buffer pool, and
         // must go back to it as soon as the last user drops the frame.
         cf = std::make_shared<VideoFrame>();
-        if (!FrameConverter::WrapYUV(frame, m_videoColorMode, *cf))
+        if (!FrameConverter::WrapYUV(frame, m_streamColor, *cf))
             cf.reset();
     }
     if (!cf) {
         cf = AcquirePooledFrame();
-        if (!conv.ConvertInto(frame, m_videoColorMode, *cf))
+        if (!conv.ConvertInto(frame, m_streamColor, *cf))
             return nullptr;
     }
     cf->pts = frame->pts;
@@ -1556,6 +1543,33 @@ void Player::TrimCacheBehindPlayhead(int64_t displayedPts) {
         m_frameCache.DiscardBefore(kfs[firstKeep]);
 }
 
+// Update the color mode, primaries and timeline label for what's on display.
+void Player::SetVideoColor(const VideoColorTags& tags) {
+    m_videoColorTags = tags;
+    m_videoColorMode = FrameConverter::ColorModeForTransfer(tags.transfer);
+    m_videoColorPrimaries = FrameConverter::PrimariesForTag(tags.primaries);
+
+    // Label: "<primaries>[ <transfer>] (<tag>)". Primaries are always present
+    // (Unknown if unspecified). The transfer is appended when known and not
+    // already named by the primaries, so e.g. BT.709 primaries + BT.709
+    // transfer reads "BT.709 (SDR)" rather than doubling up, while BT.709 +
+    // sRGB stays "BT.709 sRGB (SDR)".
+    const char* trc = TransferLabel(tags.transfer);
+    std::string label = PrimariesLabel(tags.primaries);
+    if (trc[0] != '\0' && label != trc)
+        label += std::string(" ") + trc;
+    label += (m_videoColorMode != VideoColorMode::SDR) ? " (HDR)" : " (SDR)";
+    m_videoColorSpaceLabel = std::move(label);
+}
+
+const VideoFrame* Player::DisplayFrame(VideoFramePtr frame) {
+    if (frame->colorTags.transfer != m_videoColorTags.transfer ||
+        frame->colorTags.primaries != m_videoColorTags.primaries)
+        SetVideoColor(frame->colorTags);
+    m_displayedFrame = std::move(frame);
+    return m_displayedFrame.get();
+}
+
 // --- TryGetVideoFrame (used during playback) ---
 
 const VideoFrame* Player::TryGetVideoFrame() {
@@ -1564,8 +1578,7 @@ const VideoFrame* Player::TryGetVideoFrame() {
 
     // Return the frame staged by a synchronous decode (seek/step)
     if (VideoFramePtr staged = TakeStagedFrame()) {
-        m_displayedFrame = std::move(staged);
-        return m_displayedFrame.get();
+        return DisplayFrame(std::move(staged));
     }
 
     // Only consume from async queue when playing
@@ -1657,9 +1670,7 @@ const VideoFrame* Player::TryGetVideoFrame() {
     // GOPs falling out of the step-back policy are dropped as the playhead
     // advances.
     TrimCacheBehindPlayhead(best->pts);
-    m_displayedFrame = std::move(best);
-
-    return m_displayedFrame.get();
+    return DisplayFrame(std::move(best));
 }
 
 // --- Thread management ---

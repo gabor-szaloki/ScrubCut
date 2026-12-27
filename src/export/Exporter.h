@@ -91,7 +91,8 @@ private:
 
     // Convert a decoded frame to display-ready 8-bit RGBA, the way the viewport
     // shows it. Formats the GPU pass can't read go through `fallback` first.
-    bool ConvertToRGBA(const AVFrame* frame, VideoColorMode mode, VideoColorPrimaries primaries,
+    // `stream` supplies color tags the frame lacks. Sets the progress error on failure.
+    bool ConvertToRGBA(const AVFrame* frame, const VideoColorTags& stream,
                        FrameConverter& fallback, uint8_t* dst, size_t dstPitch);
 
     bool ExportSegmentStreamCopy(const std::string& inputPath,

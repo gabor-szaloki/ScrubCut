@@ -1,6 +1,7 @@
 #pragma once
 
 #include "util/FFmpegUtils.h"
+#include "util/Types.h"
 
 #include <cstdint>
 #include <memory>
@@ -22,6 +23,12 @@ struct YUVLayout {
     float toRGB[3][4] = {};
 };
 
+// FFmpeg color tags (AVColorTransferCharacteristic / AVColorPrimaries).
+struct VideoColorTags {
+    int transfer = AVCOL_TRC_UNSPECIFIED;
+    int primaries = AVCOL_PRI_UNSPECIFIED;
+};
+
 // A decoded video frame, ready to upload. Holds either
 //  - a reference to the decoder's own YUV frame, converted to RGB on the GPU
 //    (nearly all video), or
@@ -38,6 +45,14 @@ struct VideoFrame {
     int64_t pts = 0;
     int width = 0;
     int height = 0;
+
+    // The frame's own color, or the stream's where the frame has no tag. They
+    // can differ: HLG broadcasts label the stream as SDR for old TVs and each
+    // frame as HLG, and recordings can switch between SDR and HDR.
+    VideoColorTags colorTags;
+    VideoColorMode colorMode = VideoColorMode::SDR;
+    VideoColorPrimaries colorPrimaries = VideoColorPrimaries::BT2020;
+
     bool keyframe = false;  // GOP boundary — drives the frame cache's window policy
 
     // YUV frames: owned reference to the decoded planes. The decoder may still

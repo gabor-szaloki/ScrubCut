@@ -60,7 +60,7 @@ bool VideoTexture::EnsurePlane(SDL_GPUDevice* device, Plane& plane, SDL_GPUTextu
     return true;
 }
 
-bool VideoTexture::Upload(SDL_GPUDevice* device, const VideoFrame& frame, VideoColorMode mode) {
+bool VideoTexture::Upload(SDL_GPUDevice* device, const VideoFrame& frame) {
     PROFILE_SCOPE();
     m_source = {};
     if (frame.width <= 0 || frame.height <= 0) return false;
@@ -105,8 +105,9 @@ bool VideoTexture::Upload(SDL_GPUDevice* device, const VideoFrame& frame, VideoC
         count = 1;
         copies[0].src = frame.data();
         copies[0].srcPitch = static_cast<ptrdiff_t>(frame.width) * 4;
-        copies[0].format = (mode != VideoColorMode::SDR) ? SDL_GPU_TEXTUREFORMAT_R10G10B10A2_UNORM
-                                                         : SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+        copies[0].format = (frame.colorMode != VideoColorMode::SDR)
+                                ? SDL_GPU_TEXTUREFORMAT_R10G10B10A2_UNORM
+                                : SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
         copies[0].width = frame.width;
         copies[0].height = frame.height;
         copies[0].texelBytes = 4;

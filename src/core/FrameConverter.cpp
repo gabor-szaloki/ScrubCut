@@ -63,12 +63,36 @@ FrameConverter::~FrameConverter() {
         sws_freeContext(m_swsCtx);
 }
 
-bool FrameConverter::ConvertInto(const AVFrame* frame, VideoColorMode mode, VideoFrame& dst) {
+void FrameConverter::SetColor(const AVFrame* frame, const VideoColorTags& stream,
+                              VideoFrame& dst) {
+    dst.colorTags = stream;
+    if (frame->color_trc != AVCOL_TRC_UNSPECIFIED && frame->color_trc != AVCOL_TRC_RESERVED0)
+        dst.colorTags.transfer = frame->color_trc;
+    if (frame->color_primaries != AVCOL_PRI_UNSPECIFIED &&
+        frame->color_primaries != AVCOL_PRI_RESERVED0)
+        dst.colorTags.primaries = frame->color_primaries;
+
+    // FFmpeg's HEVC and H.264 decoders never drop an HLG override (alternative
+    // transfer SEI) once seen, so SDR following an HLG section is still tagged
+    // HLG. HLG is BT.2020 only, so BT.709 primaries give it away — unless the
+    // whole stream is tagged that way.
+    if (dst.colorTags.transfer == AVCOL_TRC_ARIB_STD_B67 &&
+        dst.colorTags.primaries == AVCOL_PRI_BT709 &&
+        !(stream.transfer == AVCOL_TRC_ARIB_STD_B67 && stream.primaries == AVCOL_PRI_BT709))
+        dst.colorTags.transfer = AVCOL_TRC_BT709;
+
+    dst.colorMode = ColorModeForTransfer(dst.colorTags.transfer);
+    dst.colorPrimaries = PrimariesForTag(dst.colorTags.primaries);
+}
+
+bool FrameConverter::ConvertInto(const AVFrame* frame, const VideoColorTags& stream,
+                                 VideoFrame& dst) {
     PROFILE_SCOPE();
     if (!frame)
         return false;
 
-    EnsureContext(frame, mode);
+    SetColor(frame, stream, dst);
+    EnsureContext(frame, dst.colorMode);
     if (!m_swsCtx)
         return false;
 
@@ -79,7 +103,7 @@ bool FrameConverter::ConvertInto(const AVFrame* frame, VideoColorMode mode, Vide
     return true;
 }
 
-bool FrameConverter::WrapYUV(const AVFrame* frame, VideoColorMode mode, VideoFrame& dst) {
+bool FrameConverter::WrapYUV(const AVFrame* frame, const VideoColorTags& stream, VideoFrame& dst) {
     const AVPixelFormat fmt = static_cast<AVPixelFormat>(frame->format);
     const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(fmt);
     constexpr uint64_t kUnsupported = AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_PAL |
@@ -138,7 +162,8 @@ bool FrameConverter::WrapYUV(const AVFrame* frame, VideoColorMode mode, VideoFra
     const double cOffset = fullRange ? 128.0 * unit / maxCode : 128.0 / 224.0;
 
     double kr, kb;
-    LumaWeights(ResolveColorSpace(frame->colorspace, mode,
+    SetColor(frame, stream, dst);
+    LumaWeights(ResolveColorSpace(frame->colorspace, dst.colorMode,
                                   frame->width, frame->height), kr, kb);
     const double kg = 1.0 - kr - kb;
     const double cb[3] = { 0.0, -2.0 * kb * (1.0 - kb) / kg, 2.0 * (1.0 - kb) };

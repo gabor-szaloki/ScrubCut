@@ -701,7 +701,7 @@ void App::RenderFrame(bool duringLiveResize) {
             UpdateHDROutput();
         // Uploading may recreate the texture on display.
         m_displayTexture = nullptr;
-        if (!m_videoTexture.Upload(m_gpuDevice, *frame, mode))
+        if (!m_videoTexture.Upload(m_gpuDevice, *frame))
             return;
         // YUV needs converting, and HDR carries its PQ/HLG transfer; run those
         // through the video pass before ImGui composites them. HDR is
@@ -4841,6 +4841,7 @@ SDL_GPUGraphicsPipeline* App::EnsureCompositePipeline(SDL_GPUTextureFormat forma
 void App::UpdateHDROutput() {
     if (!m_gpuDevice || !m_window)
         return;
+    PROFILE_SCOPE();
 
     // Prefer the direct OS query (fresh — tracks the Windows SDR-brightness
     // slider live); fall back to SDL's window properties elsewhere.
@@ -4885,8 +4886,14 @@ void App::UpdateHDROutput() {
             SDL_GPU_SWAPCHAINCOMPOSITION_HDR10_ST2084,
         };
         static const char* kNames[3] = {"SDR", "HDR (scRGB)", "HDR (HDR10 PQ)"};
-        if (SDL_SetGPUSwapchainParameters(m_gpuDevice, m_window, kComps[wantMode],
-                                          SDL_GPU_PRESENTMODE_VSYNC)) {
+        // Waits for the GPU to go idle; D3D12 also recreates the swapchain.
+        bool switched;
+        {
+            PROFILE_SCOPE_N("SwitchSwapchainComposition");
+            switched = SDL_SetGPUSwapchainParameters(m_gpuDevice, m_window, kComps[wantMode],
+                                                     SDL_GPU_PRESENTMODE_VSYNC);
+        }
+        if (switched) {
             m_hdrCompositeMode = wantMode;
             m_swapchainHDR = (wantMode != 0);
             LOG_INFO("Swapchain composition -> %s", kNames[wantMode]);
