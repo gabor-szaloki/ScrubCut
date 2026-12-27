@@ -2,6 +2,8 @@
 #include "util/Log.h"
 #include "util/Profiler.h"
 
+#include <algorithm>
+
 Demuxer::~Demuxer() {
     Close();
 }
@@ -32,6 +34,11 @@ bool Demuxer::Open(const std::string& path, const char* purpose) {
         Close();
         return false;
     }
+
+    const std::string format = m_fmtCtx->iformat->name;
+    m_isProgramStream = (format == "mpeg");
+    m_seeksBetweenKeyframes = (format == "mpegts" || m_isProgramStream);
+    m_noKeyframeBefore = INT64_MIN;
 
     if (purpose) {
         // Secondary open of a file whose details the main open already logged.
@@ -68,12 +75,68 @@ bool Demuxer::Seek(double seconds) {
     AVRational tb = GetVideoTimeBase();
     int64_t ts = static_cast<int64_t>(seconds / av_q2d(tb));
 
+    if (m_seeksBetweenKeyframes)
+        ts = FindKeyframeBefore(ts);
+
     int ret = av_seek_frame(m_fmtCtx, m_videoStreamIdx, ts, AVSEEK_FLAG_BACKWARD);
     if (ret < 0) {
         LOG_WARN("Seek failed: %s", ff::ErrorString(ret).c_str());
         return false;
     }
     return true;
+}
+
+int64_t Demuxer::FindKeyframeBefore(int64_t ts) {
+    PROFILE_SCOPE();
+    const AVStream* stream = m_fmtCtx->streams[m_videoStreamIdx];
+    const int64_t second = ff::SecondsToPts(1.0, stream->time_base);
+    // Where to stop: at the first packet, or where an earlier search came up
+    // empty. A second lower, as a keyframe's dts can be under its pts.
+    int64_t floor = m_noKeyframeBefore;
+    if (stream->start_time != AV_NOPTS_VALUE)
+        floor = std::max(floor, stream->start_time);
+    if (floor != INT64_MIN)
+        floor -= second;
+
+    // Read up to the target from ever further back until a keyframe turns up,
+    // each time only up to where the previous pass started.
+    AVPacket* pkt = av_packet_alloc();
+    int64_t keyframe = AV_NOPTS_VALUE;
+    int64_t until = ts;
+    for (int64_t back = second / 2; back < 86400 * second; back *= 2) {
+        const int64_t from = ts - back;
+        if (av_seek_frame(m_fmtCtx, m_videoStreamIdx, from, AVSEEK_FLAG_BACKWARD) < 0)
+            break;
+        int64_t prevDts = AV_NOPTS_VALUE;
+        int ret;
+        while ((ret = av_read_frame(m_fmtCtx, pkt)) >= 0) {
+            const bool video = (pkt->stream_index == m_videoStreamIdx);
+            const int64_t pts = pkt->pts;
+            const int64_t dts = (pkt->dts != AV_NOPTS_VALUE) ? pkt->dts : pts;
+            const bool isKey = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
+            av_packet_unref(pkt);
+            if (!video || dts == AV_NOPTS_VALUE) continue;
+            if (dts > until) break;
+            // Return a dts, as that's what these demuxers search by. In PS a
+            // frame can start inside the previous frame's pack; reading from
+            // there gives it no pts and a wrong dts. So skip those (an earlier
+            // pass start gets them right), and land one packet early.
+            if (isKey && pts != AV_NOPTS_VALUE && pts <= ts)
+                keyframe = (m_isProgramStream && prevDts != AV_NOPTS_VALUE) ? prevDts : dts;
+            prevDts = dts;
+        }
+        if (keyframe != AV_NOPTS_VALUE) break;
+        if (from <= floor) {
+            if (ret >= 0 || ret == AVERROR_EOF)  // not cut short by a read error
+                m_noKeyframeBefore = std::max(m_noKeyframeBefore, ts);
+            break;
+        }
+        until = from + second;  // overlap, for keyframes skipped at the pass start
+    }
+    av_packet_free(&pkt);
+    // None: start a little early, so a first keyframe just after `ts` whose dts
+    // is before it isn't missed.
+    return (keyframe != AV_NOPTS_VALUE) ? keyframe : ts - second;
 }
 
 void Demuxer::SetAudioStreamIndex(int idx) {

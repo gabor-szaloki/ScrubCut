@@ -42,7 +42,16 @@ public:
     double GetVideoFrameRate() const; // fps
 
 private:
+    // Timestamp to seek to so that reading starts at the last video keyframe
+    // at or before `ts` (or just ahead of it), found by reading packets.
+    int64_t FindKeyframeBefore(int64_t ts);
+
     AVFormatContext* m_fmtCtx = nullptr;
     int m_videoStreamIdx = -1;
     int m_audioStreamIdx = -1;
+    // MPEG-TS/PS have no index: FFmpeg seeks to whatever packet is nearest, and
+    // decoding would then only start at the next keyframe, past the target.
+    bool m_seeksBetweenKeyframes = false;
+    bool m_isProgramStream = false;
+    int64_t m_noKeyframeBefore = INT64_MIN;  // known to have none up to here
 };
