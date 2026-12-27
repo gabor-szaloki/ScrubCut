@@ -78,7 +78,11 @@ static int RunExportSegment(int argc, char* argv[]) {
     exp.Start(input, s);
     while (exp.IsRunning())
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    return exp.GetProgress().error ? 1 : 0;
+    if (exp.GetProgress().error) {
+        fprintf(stderr, "export failed: %s\n", exp.GetProgress().GetError().c_str());
+        return 1;
+    }
+    return 0;
 }
 
 // Headless single-frame PNG export:

@@ -76,14 +76,22 @@ bool Exporter::EnsureVideoPass() {
 }
 
 bool Exporter::ConvertToRGBA(const AVFrame* frame, const VideoColorTags& stream,
-                             FrameConverter& fallback, uint8_t* dst, size_t dstPitch) {
+                             FrameConverter& fallback, int dstW, int dstH, uint8_t* dst,
+                             size_t dstPitch, int* readback) {
     PROFILE_SCOPE();
+    if (readback) *readback = -1;
+    auto render = [&](const VideoFrame& vf) {
+        if (!readback)
+            return m_tonemap.RenderToBuffer(vf, m_settings.tonemapper, dstW, dstH, dst, dstPitch);
+        *readback = m_tonemap.StartRender(vf, m_settings.tonemapper, dstW, dstH);
+        return *readback >= 0;
+    };
     const bool gpu = EnsureVideoPass();
     if (gpu && !CommandLine::Get().HasFlag("-cpuconvert") &&
         VideoTexture::SupportsYUV(m_gpuDevice)) {
         VideoFrame yuv;
         if (FrameConverter::WrapYUV(frame, stream, yuv) &&
-            m_tonemap.RenderToBuffer(yuv, m_settings.tonemapper, dst, dstPitch))
+            render(yuv))
             return true;
     }
 
@@ -94,7 +102,7 @@ bool Exporter::ConvertToRGBA(const AVFrame* frame, const VideoColorTags& stream,
         return false;
     }
     if (vf.colorMode != VideoColorMode::SDR) {
-        if (gpu && m_tonemap.RenderToBuffer(vf, m_settings.tonemapper, dst, dstPitch))
+        if (gpu && render(vf))
             return true;
         m_progress.SetError(gpu ? "HDR tone-mapping failed"
                                 : "HDR export needs a GPU, which is unavailable");
@@ -102,6 +110,24 @@ bool Exporter::ConvertToRGBA(const AVFrame* frame, const VideoColorTags& stream,
     }
 
     // CPU-converted SDR is display-ready already.
+    if (vf.width != dstW || vf.height != dstH) {
+        PROFILE_SCOPE_N("Exporter::ResizeOnCPU");
+        SwsContext* sws = sws_getContext(
+            vf.width, vf.height, AV_PIX_FMT_RGBA, dstW, dstH, AV_PIX_FMT_RGBA,
+            SWS_LANCZOS | SWS_FULL_CHR_H_INT | SWS_FULL_CHR_H_INP | SWS_ACCURATE_RND,
+            nullptr, nullptr, nullptr);
+        if (!sws) {
+            m_progress.SetError("Failed to create the image scaler");
+            return false;
+        }
+        const uint8_t* src[4] = {vf.data(), nullptr, nullptr, nullptr};
+        const int srcPitch[4] = {vf.width * 4, 0, 0, 0};
+        uint8_t* out[4] = {dst, nullptr, nullptr, nullptr};
+        const int outPitch[4] = {static_cast<int>(dstPitch), 0, 0, 0};
+        sws_scale(sws, src, srcPitch, 0, vf.height, out, outPitch);
+        sws_freeContext(sws);
+        return true;
+    }
     const size_t rowBytes = static_cast<size_t>(vf.width) * 4;
     for (int y = 0; y < vf.height; y++)
         std::memcpy(dst + y * dstPitch, vf.data() + y * rowBytes, rowBytes);
@@ -1146,7 +1172,8 @@ bool Exporter::ExportSegmentGIF(const std::string& inputPath,
     if (outH < 2) outH = 2;
 
     // --- Build filter graph ---
-    // buffer -> fps -> scale -> split [a][b]; [a] palettegen [p]; [b][p] paletteuse -> buffersink
+    // Frames go in already picked for the output rate and at the output size.
+    // buffer -> split [a][b]; [a] palettegen [p]; [b][p] paletteuse -> buffersink
     AVFilterGraph* filterGraph = avfilter_graph_alloc();
     if (!filterGraph) {
         m_progress.SetError("GIF: Failed to alloc filter graph");
@@ -1156,9 +1183,8 @@ bool Exporter::ExportSegmentGIF(const std::string& inputPath,
     char bufSrcArgs[512];
     snprintf(bufSrcArgs, sizeof(bufSrcArgs),
              "video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:frame_rate=%d/1",
-             srcW, srcH, static_cast<int>(AV_PIX_FMT_RGBA),
-             srcTimeBase.num, srcTimeBase.den,
-             static_cast<int>(std::round(srcFps)));
+             gifWidth, outH, static_cast<int>(AV_PIX_FMT_RGBA), 1, 100,
+             static_cast<int>(std::max(1.0, std::round(gifFps))));
 
     AVFilterContext* bufSrcCtx = nullptr;
     AVFilterContext* bufSinkCtx = nullptr;
@@ -1198,18 +1224,22 @@ bool Exporter::ExportSegmentGIF(const std::string& inputPath,
     // src_duration/speed: slow-mo gets MORE unique frames (smoother
     // motion) and fast-forward gets FEWER (no redundant duplicates).
     double srcSampleFps = (range.speed > 0.0) ? gifFps / range.speed : gifFps;
-    // The fps resampler keeps the LAST frame that rounds into a slot. With
-    // the in frame rebased to t=0 (see feedFrame) and round=up, slot 0 can
-    // only hold the in frame and each later slot holds the frame on screen at
-    // that instant. eof_action=pass plus the out frame's stretched duration
-    // makes the final slot emit the out frame.
-    char filterDesc[512];
-    snprintf(filterDesc, sizeof(filterDesc),
-             "fps=fps=%.4f:round=up:eof_action=pass,scale=%d:%d:flags=lanczos,format=rgb24,"
-             "split[a][b];"
-             "[a]palettegen=stats_mode=full[p];"
-             "[b][p]paletteuse=dither=bayer:bayer_scale=3",
-             srcSampleFps, gifWidth, outH);
+    // Output frames are slots of 1/srcSampleFps source seconds, counted from the
+    // in frame. Each shows the last frame at or before it, so a frame's own
+    // first slot is its time rounded up. (Rounding the rate keeps e.g. 29.97
+    // from landing just past a slot through floating-point error.)
+    const AVRational slotTb = av_inv_q(av_d2q(std::round(srcSampleFps * 1e4) / 1e4, INT_MAX));
+    if (slotTb.num <= 0 || slotTb.den <= 0) {
+        m_progress.SetError("GIF: Playback speed is out of range");
+        avfilter_inout_free(&inputs);
+        avfilter_inout_free(&outputs);
+        avfilter_graph_free(&filterGraph);
+        return false;
+    }
+
+    const char* filterDesc = "format=rgb24,split[a][b];"
+                             "[a]palettegen=stats_mode=full[p];"
+                             "[b][p]paletteuse=dither=bayer:bayer_scale=3";
 
     ret = avfilter_graph_parse_ptr(filterGraph, filterDesc, &inputs, &outputs, nullptr);
     avfilter_inout_free(&inputs);
@@ -1311,8 +1341,14 @@ bool Exporter::ExportSegmentGIF(const std::string& inputPath,
     int videoIdx = demuxer.GetVideoStreamIndex();
     double segStartSec = static_cast<double>(sf.inPts) * av_q2d(srcTimeBase);
     double segDuration = static_cast<double>(sf.outPts - sf.inPts) * av_q2d(srcTimeBase);
-    // One output interval of the fps resampler, in source ticks.
+    auto slotFor = [&](int64_t relPts) {
+        return av_rescale_q_rnd(relPts, srcTimeBase, slotTb, AV_ROUND_UP);
+    };
     const int64_t outIntervalTs = ff::SecondsToPts(1.0 / srcSampleFps, srcTimeBase) + 1;
+    AVFrame* held = av_frame_alloc();  // newest source frame, not yet output
+    bool haveHeld = false;
+    int64_t heldEnd = 0;   // when it stops showing (relative pts)
+    int64_t nextSlot = 0;  // next one to output
     int64_t frameCount = 0;
 
     auto encodeFilteredFrames = [&]() -> bool {
@@ -1354,16 +1390,73 @@ bool Exporter::ExportSegmentGIF(const std::string& inputPath,
         }
     };
 
-    // Feed one decoded frame to the filter graph and encode whatever comes
-    // out. Returns +1 to keep going, 0 once the out frame has been fed, -1 on
+    // Converted frames on their way to the filter graph, oldest first. The GPU
+    // works on several at once while we decode ahead.
+    struct PendingFrame {
+        AVFrame* rgba;
+        int readback;  // still on the GPU if >= 0
+        int64_t firstSlot, endSlot;
+    };
+    std::deque<PendingFrame> pending;
+    constexpr size_t kMaxPending = 4;
+
+    // Feed the graph until at most `keep` frames are pending.
+    auto feedPending = [&](size_t keep) -> bool {
+        while (pending.size() > keep) {
+            PendingFrame p = pending.front();
+            pending.pop_front();
+            bool ok = p.readback < 0 ||
+                m_tonemap.FinishRender(p.readback, p.rgba->data[0],
+                                       static_cast<size_t>(p.rgba->linesize[0]));
+            if (!ok)
+                m_progress.SetError("GIF: Reading the frame back from the GPU failed");
+            for (int64_t slot = p.firstSlot; ok && slot < p.endSlot && !m_cancel; slot++) {
+                p.rgba->pts = slot;
+                ret = av_buffersrc_add_frame_flags(bufSrcCtx, p.rgba, AV_BUFFERSRC_FLAG_KEEP_REF);
+                if (ret < 0) {
+                    m_progress.SetError("GIF: Failed to feed filter: " + ff::ErrorString(ret));
+                    ok = false;
+                } else {
+                    ok = encodeFilteredFrames();
+                }
+            }
+            av_frame_free(&p.rgba);
+            if (!ok) return false;
+        }
+        return true;
+    };
+
+    // Output the held frame for every slot before `endSlot`. Frames that get no
+    // slot are never converted.
+    auto outputHeldUntil = [&](int64_t endSlot) -> bool {
+        if (nextSlot >= endSlot) return true;
+        PendingFrame p = {av_frame_alloc(), -1, nextSlot, endSlot};
+        p.rgba->format = AV_PIX_FMT_RGBA;
+        p.rgba->width = gifWidth;
+        p.rgba->height = outH;
+        bool ok = av_frame_get_buffer(p.rgba, 0) >= 0;
+        if (!ok)
+            m_progress.SetError("GIF: Failed to alloc RGBA frame");
+        ok = ok && ConvertToRGBA(held, streamColor, gifConv, gifWidth, outH, p.rgba->data[0],
+                                 static_cast<size_t>(p.rgba->linesize[0]), &p.readback);
+        if (!ok) {
+            av_frame_free(&p.rgba);
+            return false;
+        }
+        nextSlot = endSlot;
+        pending.push_back(p);
+        return feedPending(kMaxPending - 1);
+    };
+
+    // Take one decoded frame, and output the one before it. Returns +1 to keep going, 0 once the out frame has been fed, -1 on
     // error (progress error already set).
     auto feedFrame = [&](AVFrame* frame) -> int {
         int64_t pts = frame->best_effort_timestamp;
         if (pts == AV_NOPTS_VALUE) pts = frame->pts;
         if (pts < sf.inPts) return 1;  // keyframe pre-roll before the in frame
 
-        // Stretch the out frame to a full output interval so the end of
-        // stream lands in the next slot and the resampler emits it.
+        // Stretch the out frame to a full output interval so it always gets
+        // a slot.
         if (pts >= sf.outPts)
             frame->duration = std::max<int64_t>(frame->duration, outIntervalTs);
 
@@ -1376,34 +1469,17 @@ bool Exporter::ExportSegmentGIF(const std::string& inputPath,
             m_progress.fraction = base + std::max(0.0f, std::min(segProgress, 1.0f)) / totalItems;
         }
 
-        // In frame at t=0 so it owns the resampler's first slot; output
-        // timestamps are regenerated anyway.
-        frame->pts = pts - sf.inPts;
+        const int64_t relPts = pts - sf.inPts;
+        if (haveHeld) {
+            if (!outputHeldUntil(slotFor(relPts))) return -1;
+        } else {
+            nextSlot = slotFor(relPts);
+        }
+        heldEnd = relPts + frame->duration;
+        av_frame_unref(held);
+        av_frame_move_ref(held, frame);
+        haveHeld = true;
 
-        AVFrame* rgbaFrame = av_frame_alloc();
-        rgbaFrame->format = AV_PIX_FMT_RGBA;
-        rgbaFrame->width = frame->width;
-        rgbaFrame->height = frame->height;
-        if (av_frame_get_buffer(rgbaFrame, 0) < 0) {
-            av_frame_free(&rgbaFrame);
-            m_progress.SetError("GIF: Failed to alloc RGBA frame");
-            return -1;
-        }
-        if (!ConvertToRGBA(frame, streamColor, gifConv, rgbaFrame->data[0],
-                           static_cast<size_t>(rgbaFrame->linesize[0]))) {
-            av_frame_free(&rgbaFrame);
-            return -1;
-        }
-        rgbaFrame->pts = frame->pts;
-        rgbaFrame->duration = frame->duration;
-        ret = av_buffersrc_add_frame(bufSrcCtx, rgbaFrame);
-        av_frame_free(&rgbaFrame);
-        if (ret < 0) {
-            m_progress.SetError("GIF: Failed to feed filter: " + ff::ErrorString(ret));
-            return -1;
-        }
-
-        if (!encodeFilteredFrames()) return -1;
         // Presentation order: the first frame at or past the out pts is the
         // out frame.
         return (pts >= sf.outPts) ? 0 : 1;
@@ -1445,9 +1521,17 @@ bool Exporter::ExportSegmentGIF(const std::string& inputPath,
     }
     if (feedStatus < 0) goto gif_cleanup;
 
+    if (haveHeld && !outputHeldUntil(slotFor(heldEnd))) goto gif_cleanup;
+    if (!feedPending(0)) goto gif_cleanup;
+
     // Flush filter graph
     if (av_buffersrc_add_frame(bufSrcCtx, nullptr) < 0) goto gif_cleanup;
     if (!encodeFilteredFrames()) goto gif_cleanup;
+
+    if (frameCount == 0 && !m_cancel) {
+        m_progress.SetError("GIF: No frames could be decoded in this range");
+        goto gif_cleanup;
+    }
 
     // Flush encoder
     avcodec_send_frame(encCtx, nullptr);
@@ -1465,6 +1549,8 @@ bool Exporter::ExportSegmentGIF(const std::string& inputPath,
 
     av_packet_free(&pkt);
     av_frame_free(&decFrame);
+    av_frame_free(&held);
+    for (PendingFrame& p : pending) av_frame_free(&p.rgba);
     av_frame_free(&filtFrame);
     av_packet_free(&encPkt);
     avcodec_free_context(&encCtx);
@@ -1478,6 +1564,8 @@ gif_cleanup:
     av_write_trailer(outFmt);
     av_packet_free(&pkt);
     av_frame_free(&decFrame);
+    av_frame_free(&held);
+    for (PendingFrame& p : pending) av_frame_free(&p.rgba);
     av_frame_free(&filtFrame);
     av_packet_free(&encPkt);
     avcodec_free_context(&encCtx);
@@ -1594,7 +1682,7 @@ bool Exporter::ExportFramePNG(const std::string& inputPath,
     FrameConverter conv;  // for formats the GPU pass can't read
     std::vector<uint8_t> rgba(static_cast<size_t>(W) * H * 4);
     const bool converted =
-        ConvertToRGBA(captured, {vparams->color_trc, vparams->color_primaries}, conv,
+        ConvertToRGBA(captured, {vparams->color_trc, vparams->color_primaries}, conv, W, H,
                       rgba.data(), static_cast<size_t>(W) * 4);
     av_frame_free(&captured);
     if (!converted)

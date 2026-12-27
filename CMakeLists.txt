@@ -104,7 +104,7 @@ file(MAKE_DIRECTORY "${_SHADER_BLOB_DIR}")
 
 # <basename>.<stage>.hlsl sources to compile; keep in sync with the symbol
 # list in cmake/EmbedShaders.cmake.
-set(_SHADER_SOURCES tonemap.vert tonemap.frag composite.frag)
+set(_SHADER_SOURCES tonemap.vert tonemap.frag composite.frag resize.frag)
 
 # Only the formats the platform's SDL_GPU backends can consume get embedded:
 # D3D12/Vulkan (Windows) and Vulkan (Linux) never load MSL, and Metal (macOS)

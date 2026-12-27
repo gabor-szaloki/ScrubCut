@@ -6,6 +6,7 @@
 #include <SDL3/SDL_gpu.h>
 
 #include <cstdint>
+#include <vector>
 
 // GPU video conversion pass: YUV -> RGB, and tone-mapping for HDR.
 //
@@ -49,13 +50,30 @@ public:
                             float sdrWhite = 1.0f);
 
     // Convert a frame into 8-bit RGBA on the CPU side (`dst`, `dstPitch` bytes
-    // per row, top row first) — the export path. Same upload and shader as the
+    // per row, top row first) — the export path — resized to `dstW` x `dstH`
+    // (Lanczos) if that isn't the frame's own size. Same upload and shader as the
     // display (HDR is tone-mapped for SDR output), so exports match it. Returns
     // false if not ready or on error. Blocks until the GPU finishes.
     bool RenderToBuffer(const VideoFrame& frame, Tonemapper tonemapper,
-                        uint8_t* dst, size_t dstPitch);
+                        int dstW, int dstH, uint8_t* dst, size_t dstPitch);
+
+    // The two halves of RenderToBuffer, to keep several frames in flight:
+    // StartRender submits the GPU work and returns a readback id (-1 on error),
+    // FinishRender waits for it and copies the pixels out. `frame` isn't needed
+    // after StartRender.
+    int StartRender(const VideoFrame& frame, Tonemapper tonemapper, int dstW, int dstH);
+    bool FinishRender(int readback, uint8_t* dst, size_t dstPitch);
 
 private:
+    // Resize `src` into m_resizeTex[1]. Creates what it needs on first use.
+    SDL_GPUTexture* Resize(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* src, int srcW, int srcH,
+                           int dstW, int dstH);
+    bool EnsureResize(int srcH, int dstW, int dstH);
+
+    SDL_GPUTexture* Render(const VideoSource& src, VideoColorMode mode,
+                           VideoColorPrimaries primaries, Tonemapper tonemapper,
+                           bool hdrPassthrough, float headroom, float sdrWhite,
+                           int targetW, int targetH);
     bool EnsureTarget(int width, int height, SDL_GPUTextureFormat format);
     // Record the fullscreen pass rendering `src` into m_outTex.
     void RecordRenderPass(SDL_GPUCommandBuffer* cmd, const VideoSource& src,
@@ -74,8 +92,21 @@ private:
     SDL_GPUTextureFormat m_outFormat = SDL_GPU_TEXTUREFORMAT_INVALID;
     int m_outW = 0;
     int m_outH = 0;
+    // Resize for RenderToBuffer: horizontal pass into an FP16 texture (keeps
+    // Lanczos overshoot), then vertical into RGBA8.
+    SDL_GPUGraphicsPipeline* m_resizePipeline[2] = {};
+    SDL_GPUTexture* m_resizeTex[2] = {};
+    int m_resizeSrcH = 0;
+    int m_resizeW = 0;
+    int m_resizeH = 0;
     VideoTexture m_upload;  // source textures for RenderToBuffer
-    SDL_GPUTransferBuffer* m_downloadTB = nullptr;  // sized for m_downloadW x H
-    int m_downloadW = 0;
-    int m_downloadH = 0;
+
+    struct Readback {
+        SDL_GPUTransferBuffer* buffer = nullptr;
+        Uint32 size = 0;
+        SDL_GPUFence* fence = nullptr;  // set while in flight
+        int width = 0;
+        int height = 0;
+    };
+    std::vector<Readback> m_readbacks;  // reused
 };

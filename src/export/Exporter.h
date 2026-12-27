@@ -91,9 +91,13 @@ private:
 
     // Convert a decoded frame to display-ready 8-bit RGBA, the way the viewport
     // shows it. Formats the GPU pass can't read go through `fallback` first.
-    // `stream` supplies color tags the frame lacks. Sets the progress error on failure.
+    // `stream` supplies color tags the frame lacks. Resized to dstW x dstH
+    // if the frame isn't that size. Sets the progress error on failure.
+    // With `readback`, the GPU may still be working on return: it's then set to
+    // the id to pass to VideoTonemap::FinishRender, else to -1 (`dst` is ready).
     bool ConvertToRGBA(const AVFrame* frame, const VideoColorTags& stream,
-                       FrameConverter& fallback, uint8_t* dst, size_t dstPitch);
+                       FrameConverter& fallback, int dstW, int dstH, uint8_t* dst,
+                       size_t dstPitch, int* readback = nullptr);
 
     bool ExportSegmentStreamCopy(const std::string& inputPath,
                                   const TimeRange& range,

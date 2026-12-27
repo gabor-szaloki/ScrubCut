@@ -74,12 +74,13 @@ void FrameConverter::SetColor(const AVFrame* frame, const VideoColorTags& stream
 
     // FFmpeg's HEVC and H.264 decoders never drop an HLG override (alternative
     // transfer SEI) once seen, so SDR following an HLG section is still tagged
-    // HLG. HLG is BT.2020 only, so BT.709 primaries give it away — unless the
-    // whole stream is tagged that way.
-    if (dst.colorTags.transfer == AVCOL_TRC_ARIB_STD_B67 &&
-        dst.colorTags.primaries == AVCOL_PRI_BT709 &&
-        !(stream.transfer == AVCOL_TRC_ARIB_STD_B67 && stream.primaries == AVCOL_PRI_BT709))
-        dst.colorTags.transfer = AVCOL_TRC_BT709;
+    // HLG. HLG is BT.2020 only, so other primaries give it away — unless the
+    // whole stream is tagged that way. BT.2020 SDR can't be told apart.
+    const int primaries = dst.colorTags.primaries;
+    if (dst.colorTags.transfer == AVCOL_TRC_ARIB_STD_B67 && primaries != AVCOL_PRI_BT2020 &&
+        primaries != AVCOL_PRI_UNSPECIFIED &&
+        !(stream.transfer == AVCOL_TRC_ARIB_STD_B67 && stream.primaries == primaries))
+        dst.colorTags.transfer = AVCOL_TRC_UNSPECIFIED;
 
     dst.colorMode = ColorModeForTransfer(dst.colorTags.transfer);
     dst.colorPrimaries = PrimariesForTag(dst.colorTags.primaries);
