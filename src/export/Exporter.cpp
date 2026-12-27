@@ -1107,6 +1107,13 @@ bool Exporter::ExportSegmentGIF(const std::string& inputPath,
     VideoColorPrimaries colorPrimaries = vpar ? FrameConverter::PrimariesForTag(vpar->color_primaries)
                                               : VideoColorPrimaries::BT2020;
     const bool hdr = (colorMode != VideoColorMode::SDR);
+    // Same matrix for untagged files as the viewport uses, so colors match.
+    // RGB and palette sources (e.g. GIF) have no matrix; leave their tag alone.
+    const AVPixFmtDescriptor* srcDesc = av_pix_fmt_desc_get(srcFmt);
+    const bool srcIsYUV = srcDesc &&
+        !(srcDesc->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_PAL));
+    if (srcIsYUV)
+        colorspace = FrameConverter::ResolveColorSpace(colorspace, colorMode, srcW, srcH);
     if (hdr && !EnsureTonemap()) {
         m_progress.SetError("GIF: HDR export needs the GPU tone-mapper, which is unavailable");
         return false;
@@ -1410,6 +1417,10 @@ bool Exporter::ExportSegmentGIF(const std::string& inputPath,
             ret = av_buffersrc_add_frame_flags(bufSrcCtx, rgbaFrame, AV_BUFFERSRC_FLAG_KEEP_REF);
             av_frame_free(&rgbaFrame);
         } else {
+            // Must agree with the buffer source's colorspace argument.
+            if (srcIsYUV)
+                frame->colorspace = FrameConverter::ResolveColorSpace(
+                    frame->colorspace, colorMode, frame->width, frame->height);
             ret = av_buffersrc_add_frame(bufSrcCtx, frame);
         }
         if (ret < 0) {

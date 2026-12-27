@@ -2,6 +2,22 @@
 #include "util/Log.h"
 #include "util/Profiler.h"
 
+extern "C" {
+#include <libavutil/pixdesc.h>
+}
+
+// SWS_CS_* coefficient set for a (resolved) stream matrix.
+static int SwsColorSpace(AVColorSpace cs) {
+    switch (cs) {
+        case AVCOL_SPC_BT709:      return SWS_CS_ITU709;
+        case AVCOL_SPC_FCC:        return SWS_CS_FCC;
+        case AVCOL_SPC_SMPTE240M:  return SWS_CS_SMPTE240M;
+        case AVCOL_SPC_BT2020_NCL:
+        case AVCOL_SPC_BT2020_CL:  return SWS_CS_BT2020;
+        default:                   return SWS_CS_ITU601;
+    }
+}
+
 VideoColorMode FrameConverter::ColorModeForTransfer(int colorTrc) {
     switch (colorTrc) {
         case AVCOL_TRC_SMPTE2084:    return VideoColorMode::HDR_PQ;   // HDR10 / PQ
@@ -18,6 +34,16 @@ VideoColorPrimaries FrameConverter::PrimariesForTag(int colorPrimaries) {
         case AVCOL_PRI_BT2020:
         default:                 return VideoColorPrimaries::BT2020;
     }
+}
+
+AVColorSpace FrameConverter::ResolveColorSpace(AVColorSpace tagged, VideoColorMode mode,
+                                               int width, int height) {
+    if (tagged != AVCOL_SPC_UNSPECIFIED && tagged != AVCOL_SPC_RESERVED)
+        return tagged;
+    if (mode != VideoColorMode::SDR)
+        return AVCOL_SPC_BT2020_NCL;
+    // SD tops out at 720x576 (PAL); anything larger is HD-era BT.709.
+    return (width >= 1280 || height > 576) ? AVCOL_SPC_BT709 : AVCOL_SPC_SMPTE170M;
 }
 
 FrameConverter::~FrameConverter() {
@@ -90,7 +116,8 @@ void FrameConverter::EnsureContext(AVFrame* frame) {
     const int trc = frame->color_trc;
 
     if (m_swsCtx && m_width == width && m_height == height &&
-        m_srcFmt == srcFmt && m_srcTrc == trc)
+        m_srcFmt == srcFmt && m_srcTrc == trc &&
+        m_srcColorSpace == frame->colorspace && m_srcRange == frame->color_range)
         return;
 
     PROFILE_SCOPE_N("FrameConverter::RebuildContext");
@@ -104,11 +131,13 @@ void FrameConverter::EnsureContext(AVFrame* frame) {
     m_height = height;
     m_srcFmt = srcFmt;
     m_srcTrc = trc;
+    m_srcColorSpace = frame->colorspace;
+    m_srcRange = frame->color_range;
     m_colorMode = ColorModeForTransfer(trc);
 
     // Normalize deprecated JPEG-range formats to their standard equivalents.
     // The actual range is communicated via sws_setColorspaceDetails below.
-    bool fullRange = false;
+    bool fullRange = (frame->color_range == AVCOL_RANGE_JPEG);
     AVPixelFormat normalizedFmt = srcFmt;
     switch (srcFmt) {
         case AV_PIX_FMT_YUVJ420P: normalizedFmt = AV_PIX_FMT_YUV420P; fullRange = true; break;
@@ -135,25 +164,16 @@ void FrameConverter::EnsureContext(AVFrame* frame) {
         return;
     }
 
-    if (hdr) {
-        // Apply the BT.2020 YUV->RGB matrix coefficients (the standard for HDR
-        // content) with the correct input range so the 10-bit R'G'B' is
-        // reconstructed faithfully. The transfer function (PQ/HLG) and the source
-        // primaries (BT.2020 or P3) are deliberately preserved — the GPU
-        // tone-mapper decodes them. dstRange is full (RGB is always full range).
-        int srcRange = (frame->color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
-        const int* inv_table = sws_getCoefficients(SWS_CS_BT2020);
-        const int* table = sws_getCoefficients(SWS_CS_BT2020);
-        sws_setColorspaceDetails(m_swsCtx, inv_table, srcRange, table, 1,
+    // Decode with the stream's own YUV matrix and range; swscale otherwise
+    // assumes limited-range BT.601. For HDR the transfer function (PQ/HLG) and
+    // source primaries are deliberately left alone — the GPU tone-mapper
+    // decodes them. RGB and palette sources have no matrix to undo.
+    const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(normalizedFmt);
+    if (desc && !(desc->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_PAL))) {
+        const AVColorSpace cs = ResolveColorSpace(frame->colorspace, m_colorMode, width, height);
+        const int* table = sws_getCoefficients(SwsColorSpace(cs));
+        sws_setColorspaceDetails(m_swsCtx, table, fullRange ? 1 : 0, table, 1,
                                  0, 1 << 16, 1 << 16);
-    } else if (fullRange) {
-        // SDR JPEG-range input: keep the default (BT.601/709) coefficients but
-        // flag the input as full range so the conversion matrix is correct.
-        int srcRange = 1;
-        int dstRange = 1;
-        const int* inv_table = sws_getCoefficients(SWS_CS_DEFAULT);
-        const int* table = sws_getCoefficients(SWS_CS_DEFAULT);
-        sws_setColorspaceDetails(m_swsCtx, inv_table, srcRange, table, dstRange, 0, 1 << 16, 1 << 16);
     }
 }
 

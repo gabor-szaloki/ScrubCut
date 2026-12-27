@@ -44,6 +44,11 @@ public:
     // that omit the tag keep working exactly as before.
     static VideoColorPrimaries PrimariesForTag(int colorPrimaries);
 
+    // The YUV matrix to decode a stream with: its own tag, or when untagged a
+    // guess — BT.2020 for HDR, else BT.709 for HD sizes and BT.601 for SD.
+    static AVColorSpace ResolveColorSpace(AVColorSpace tagged, VideoColorMode mode,
+                                          int width, int height);
+
 private:
     void EnsureContext(AVFrame* frame);
     int OutputSize() const;                       // bytes for the current context
@@ -57,6 +62,9 @@ private:
     int m_bufferSize = 0;
     AVPixelFormat m_srcFmt = AV_PIX_FMT_NONE;
     AVPixelFormat m_dstFmt = AV_PIX_FMT_RGBA;
-    int m_srcTrc = -1;  // AVColorTransferCharacteristic of the cached context
+    // Color tags of the cached context.
+    int m_srcTrc = -1;         // AVColorTransferCharacteristic
+    int m_srcColorSpace = -1;  // AVColorSpace
+    int m_srcRange = -1;       // AVColorRange
     VideoColorMode m_colorMode = VideoColorMode::SDR;
 };
