@@ -12,6 +12,10 @@ vcpkg_from_github(
     HEAD_REF master
 )
 
+# Upstream installs non-Release libraries into a per-config subfolder, where
+# vcpkg doesn't look for DLLs to copy next to the exe (debug builds wouldn't start).
+vcpkg_replace_string("${SOURCE_PATH}/CMakeLists.txt" "/$<IF:$<CONFIG:Release>,,$<CONFIG>>" "")
+
 string(COMPARE EQUAL "${VCPKG_LIBRARY_LINKAGE}" "static" TRACY_STATIC)
 
 # The TRACY_* options propagate to consumers as PUBLIC compile definitions.
