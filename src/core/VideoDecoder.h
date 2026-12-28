@@ -67,5 +67,8 @@ private:
     void ApplyContainerCrop(AVFrame* frame);
 
     AVCodecContext* m_codecCtx = nullptr;
+    // Last frame handed out, and its distance from the one before (see FinishFrame).
+    int64_t m_lastPts = AV_NOPTS_VALUE;
+    int64_t m_lastStep = 0;
     unsigned m_cropTop = 0, m_cropBottom = 0, m_cropLeft = 0, m_cropRight = 0;
 };

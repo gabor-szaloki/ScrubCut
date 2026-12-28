@@ -93,8 +93,7 @@ bool Demuxer::Seek(double seconds) {
     int64_t ts = static_cast<int64_t>(seconds / av_q2d(tb)) +
                  av_rescale_q(m_timelineStart, AV_TIME_BASE_Q, tb);
 
-    if (m_seeksBetweenKeyframes)
-        ts = FindKeyframeBefore(ts);
+    ts = m_seeksBetweenKeyframes ? FindKeyframeBefore(ts) : SkipLateKeyframe(ts);
 
     int ret = av_seek_frame(m_fmtCtx, m_videoStreamIdx, ts, AVSEEK_FLAG_BACKWARD);
     if (ret < 0) {
@@ -102,6 +101,37 @@ bool Demuxer::Seek(double seconds) {
         return false;
     }
     return true;
+}
+
+int64_t Demuxer::SkipLateKeyframe(int64_t ts) {
+    PROFILE_SCOPE();
+    const AVStream* stream = m_fmtCtx->streams[m_videoStreamIdx];
+    AVPacket* pkt = av_packet_alloc();
+    int64_t from = ts;
+    int64_t result = ts;
+    for (double back = 0.05; back < 60.0; back *= 2.0) {
+        bool found = false;
+        if (av_seek_frame(m_fmtCtx, m_videoStreamIdx, from, AVSEEK_FLAG_BACKWARD) >= 0) {
+            while (!found && av_read_frame(m_fmtCtx, pkt) >= 0) {
+                found = (pkt->stream_index == m_videoStreamIdx);
+                if (!found) av_packet_unref(pkt);
+            }
+        }
+        const int64_t pts = pkt->pts;
+        const int64_t dts = pkt->dts;
+        av_packet_unref(pkt);
+        if (found && (pts == AV_NOPTS_VALUE || pts <= ts)) {
+            result = from;
+            break;
+        }
+        if (stream->start_time != AV_NOPTS_VALUE && from < stream->start_time)
+            break;  // nothing earlier
+        if (found && dts != AV_NOPTS_VALUE)
+            from = std::min(from, dts);
+        from -= ff::SecondsToPts(back, stream->time_base);
+    }
+    av_packet_free(&pkt);
+    return result;
 }
 
 int64_t Demuxer::FindKeyframeBefore(int64_t ts) {
@@ -125,7 +155,6 @@ int64_t Demuxer::FindKeyframeBefore(int64_t ts) {
         const int64_t from = ts - back;
         if (av_seek_frame(m_fmtCtx, m_videoStreamIdx, from, AVSEEK_FLAG_BACKWARD) < 0)
             break;
-        int64_t prevDts = AV_NOPTS_VALUE;
         int ret;
         while ((ret = av_read_frame(m_fmtCtx, pkt)) >= 0) {
             const bool video = (pkt->stream_index == m_videoStreamIdx);
@@ -138,10 +167,10 @@ int64_t Demuxer::FindKeyframeBefore(int64_t ts) {
             // Return a dts, as that's what these demuxers search by. In PS a
             // frame can start inside the previous frame's pack; reading from
             // there gives it no pts and a wrong dts. So skip those (an earlier
-            // pass start gets them right), and land one packet early.
+            // pass start gets them right), and land a little early. The dts of
+            // the packets before it can't be used: they aren't always lower.
             if (isKey && pts != AV_NOPTS_VALUE && pts <= ts)
-                keyframe = (m_isProgramStream && prevDts != AV_NOPTS_VALUE) ? prevDts : dts;
-            prevDts = dts;
+                keyframe = m_isProgramStream ? dts - second / 4 : dts;
         }
         if (keyframe != AV_NOPTS_VALUE) break;
         if (from <= floor) {

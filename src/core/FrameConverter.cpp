@@ -2,6 +2,8 @@
 #include "util/Log.h"
 #include "util/Profiler.h"
 
+#include <cstring>
+
 extern "C" {
 #include <libavutil/pixdesc.h>
 }
@@ -97,8 +99,17 @@ bool FrameConverter::ConvertInto(const AVFrame* frame, const VideoColorTags& str
     if (!m_swsCtx)
         return false;
 
-    dst.Resize(static_cast<size_t>(OutputSize()));
-    ScaleInto(frame, dst.data());
+    // swscale's fast x86 YUV -> RGB path skips the last columns when rows aren't
+    // padded to its block size. Convert with padding, then pack the rows.
+    const size_t rowBytes = static_cast<size_t>(m_width) * 4;
+    const size_t stride = (rowBytes + 63) / 64 * 64;  // 16 px
+    dst.Resize(stride * m_height);
+    ScaleInto(frame, dst.data(), static_cast<int>(stride));
+    if (stride != rowBytes) {
+        for (int y = 1; y < m_height; y++)
+            std::memmove(dst.data() + y * rowBytes, dst.data() + y * stride, rowBytes);
+        dst.Resize(rowBytes * m_height);
+    }
     dst.width = m_width;
     dst.height = m_height;
     return true;
@@ -187,15 +198,11 @@ bool FrameConverter::WrapYUV(const AVFrame* frame, const VideoColorTags& stream,
     return true;
 }
 
-int FrameConverter::OutputSize() const {
-    return av_image_get_buffer_size(m_dstFmt, m_width, m_height, 1);
-}
-
-void FrameConverter::ScaleInto(const AVFrame* frame, uint8_t* dst) {
+void FrameConverter::ScaleInto(const AVFrame* frame, uint8_t* dst, int stride) {
     // sws_scale reads four plane entries from both arrays, even for packed
     // output, so they must have four elements (unused ones zeroed).
     uint8_t* dstData[4] = { dst, nullptr, nullptr, nullptr };
-    int dstLinesize[4] = { m_width * 4, 0, 0, 0 };
+    int dstLinesize[4] = { stride, 0, 0, 0 };
 
     sws_scale(m_swsCtx,
               frame->data, frame->linesize,

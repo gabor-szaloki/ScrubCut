@@ -49,6 +49,13 @@ public:
     double GetVideoFrameRate() const; // fps
 
 private:
+    // Timestamp to seek to so that reading starts at a keyframe not shown after
+    // `ts`, for formats with an index. FFmpeg searches that by dts, so just
+    // before a keyframe it can pick that one, whose earlier-shown frames need the
+    // previous GOP (open GOP). Near the end it can also land past the last
+    // packet (FLV) or fail (HLS).
+    int64_t SkipLateKeyframe(int64_t ts);
+
     // Timestamp to seek to so that reading starts at the last video keyframe
     // at or before `ts` (or just ahead of it), found by reading packets.
     int64_t FindKeyframeBefore(int64_t ts);

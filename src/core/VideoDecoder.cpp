@@ -76,6 +76,8 @@ bool VideoDecoder::Open(AVCodecParameters* codecParams, bool quiet) {
 }
 
 void VideoDecoder::Close() {
+    m_lastPts = AV_NOPTS_VALUE;
+    m_lastStep = 0;
     if (m_codecCtx) {
         avcodec_free_context(&m_codecCtx);
         m_codecCtx = nullptr;
@@ -93,6 +95,13 @@ void VideoDecoder::FinishFrame(AVFrame* frame) {
     // seek. The player can't place those (and would wait for them forever).
     if (frame->pts == AV_NOPTS_VALUE)
         frame->pts = frame->best_effort_timestamp;
+    // The very last one can lack even that: assume it follows on evenly.
+    if (frame->pts == AV_NOPTS_VALUE && m_lastPts != AV_NOPTS_VALUE && m_lastStep > 0)
+        frame->pts = m_lastPts + m_lastStep;
+    if (frame->pts != AV_NOPTS_VALUE) {
+        if (m_lastPts != AV_NOPTS_VALUE) m_lastStep = frame->pts - m_lastPts;
+        m_lastPts = frame->pts;
+    }
     ApplyContainerCrop(frame);
 }
 
@@ -115,6 +124,8 @@ void VideoDecoder::ApplyContainerCrop(AVFrame* frame) {
 }
 
 void VideoDecoder::Flush() {
+    m_lastPts = AV_NOPTS_VALUE;
+    m_lastStep = 0;
     if (m_codecCtx)
         avcodec_flush_buffers(m_codecCtx);
 }

@@ -53,8 +53,7 @@ public:
 private:
     static void SetColor(const AVFrame* frame, const VideoColorTags& stream, VideoFrame& dst);
     void EnsureContext(const AVFrame* frame, VideoColorMode mode);
-    int OutputSize() const;                       // bytes for the current context
-    void ScaleInto(const AVFrame* frame, uint8_t* dst); // shared sws_scale core
+    void ScaleInto(const AVFrame* frame, uint8_t* dst, int stride); // shared sws_scale core
 
     SwsContext* m_swsCtx = nullptr;
     int m_width = 0;

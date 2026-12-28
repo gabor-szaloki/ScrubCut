@@ -334,14 +334,16 @@ void Player::Play() {
         // playback ended which leaves it parked too).
         ParkPipeline();
         FlushPipelineState();
+        ClearStagedFrame();
         m_demuxer.Seek(0.0);
         m_eof = false;
         m_clock.SetTime(0.0);
     }
     m_eof = false;
 
+    // A staged frame is kept: it's where the last seek or step landed, and may
+    // not have been shown yet.
     double resumeTime = m_clock.GetTime();
-    ClearStagedFrame();
 
     // Audio played well past the resume point: that content is gone and the
     // packet queue only continues from the end of the buffered audio, so
@@ -555,7 +557,8 @@ void Player::SeekThread() {
             double currentSec = m_clock.GetTime();
             double delta = target - currentSec;
             double frameDur = GetFrameDuration();
-            if (!wasPlayingOrResume && delta > -frameDur && delta <= 0.0) {
+            // Just under a frame: a whole one back is the previous frame.
+            if (!wasPlayingOrResume && delta > -0.99 * frameDur && delta <= 0.0) {
                 goto seekDone;
             }
         }
@@ -798,7 +801,9 @@ void Player::StepFrame(int direction) {
             int64_t prevLast = m_lastDisplayedPts;
             double prevClock = m_clock.GetTime();
             FlushPipelineState();
-            SyncSeekAndDecode((prevLast + 1) * av_q2d(tb), /*clearCache=*/false);
+            // Half a tick extra: the target is truncated back to ticks, and a
+            // rounding error must not turn it into the current frame.
+            SyncSeekAndDecode((prevLast + 1.5) * av_q2d(tb), /*clearCache=*/false);
             m_needsResync = false;
             if (m_lastDisplayedPts == prevLast) {
                 // Confirmed at the last frame. Keep the clock where it was —
@@ -1176,6 +1181,10 @@ done:
             // by up to a GOP duration.
             m_audioOutput.ResetPosition(frameSec);
             FilterAudioQueueBefore(frameSec);
+            // Earlier audio may still follow in the file: program streams
+            // store it well behind the video. Trim that on arrival, or it
+            // plays late by up to the 250 ms SyncAudioToClock tolerates.
+            m_audioSkipUntil.store(frameSec, std::memory_order_relaxed);
         }
 
         // Only prepare the final target frame (skip intermediates for speed)
@@ -1231,10 +1240,26 @@ bool Player::SyncSeekAndDecodeBefore(double seekSec, int64_t maxPts) {
         // immediate predecessor.
         int maxPackets = 5000;
         int framesAtOrAfterMax = 0;
+        bool eofHit = false;
+
+        // Returns false once enough frames past maxPts have come out.
+        auto handleFrame = [&](AVFrame* f) -> bool {
+            if (f->pts < maxPts) {
+                // Cache every predecessor we had to decode anyway —
+                // subsequent back-steps hit these instead of re-seeking.
+                if (VideoFramePtr cf = PrepareFrame(m_frameConverter, f)) {
+                    m_frameCache.Put(std::move(cf));
+                    gotAny = true;
+                }
+            } else {
+                framesAtOrAfterMax++;
+            }
+            return framesAtOrAfterMax < kReorderDepth;
+        };
 
         while (maxPackets > 0 && framesAtOrAfterMax < kReorderDepth) {
             int ret = m_demuxer.ReadPacket(pkt);
-            if (ret == AVERROR_EOF) { m_eof = true; break; }
+            if (ret == AVERROR_EOF) { m_eof = true; eofHit = true; break; }
             if (ret < 0) break;
 
             if (pkt->stream_index != m_demuxer.GetVideoStreamIndex()) {
@@ -1251,19 +1276,15 @@ bool Player::SyncSeekAndDecodeBefore(double seekSec, int64_t maxPts) {
                 if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) break;
                 if (ret < 0) break;
 
-                if (frame->pts < maxPts) {
-                    // Cache every predecessor we had to decode anyway —
-                    // subsequent back-steps hit these instead of re-seeking.
-                    if (VideoFramePtr cf = PrepareFrame(m_frameConverter, frame)) {
-                        m_frameCache.Put(std::move(cf));
-                        gotAny = true;
-                    }
-                } else {
-                    framesAtOrAfterMax++;
-                }
+                handleFrame(frame);
                 av_frame_unref(frame);
             }
         }
+
+        // Near the end the immediate predecessor can still be inside the
+        // decoder; without it an older frame would be taken for it.
+        if (eofHit)
+            m_videoDecoder.DrainAtEOF(frame, handleFrame);
 
         if (gotAny) break;
 
@@ -1876,7 +1897,9 @@ void Player::VideoDecodeThread() {
     AVFrame* frame = av_frame_alloc();
     AVFrame* held = nullptr;  // frame awaiting push (preserved across park)
     uint64_t heldGen = 0;
-    bool drainedEof = false;
+    // Flush generation whose decoder was drained at EOF. Not "has m_eof been
+    // false since": on a very short file it can flip back before we look.
+    uint64_t drainedGen = UINT64_MAX;
 
     while (true) {
         if (!WorkerParkOrExit()) break;
@@ -1892,16 +1915,20 @@ void Player::VideoDecodeThread() {
             av_frame_free(&held);
         }
 
-        // Re-arm EOF drain whenever m_eof goes back to false (post-seek).
-        if (!m_eof.load(std::memory_order_relaxed)) drainedEof = false;
-
         // EOF idle: drain decoder once, then poll until state changes.
         if (m_eof.load(std::memory_order_relaxed) && m_videoPacketQueue.Empty()) {
-            if (!drainedEof) {
-                drainedEof = true;
+            const uint64_t gen = m_pipelineFlushGen.load(std::memory_order_relaxed);
+            if (drainedGen != gen) {
                 m_videoDecoder.DrainAtEOF(frame, [&](AVFrame* f) {
-                    return m_decodedFrameQueue.Push(f);
+                    if (m_decodedFrameQueue.Push(f)) return true;
+                    // Park requested. Save for redelivery, drain the rest after.
+                    held = av_frame_alloc();
+                    av_frame_move_ref(held, f);
+                    heldGen = gen;
+                    return false;
                 });
+                if (held) continue;  // top-of-loop handles the park
+                drainedGen = gen;
             }
             std::unique_lock<std::mutex> lk(m_pipelineMutex);
             m_pipelineCv.wait_for(lk, std::chrono::milliseconds(50), [&] {
