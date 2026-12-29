@@ -68,11 +68,10 @@ FrameConverter::~FrameConverter() {
 }
 
 // HLG is relative, and we decode it for its nominal 1000 nits. PQ is absolute up
-// to 10000: go by the file's metadata, or else a typical grade.
+// to 10000: go by the frame's metadata, 0 if it has none.
 static float ContentPeakNits(const AVFrame* frame, VideoColorMode mode) {
-    constexpr float kDefault = 1000.0f;
     if (mode != VideoColorMode::HDR_PQ)
-        return kDefault;
+        return VideoFrame::kDefaultPeakNits;
     float peak = 0.0f;
     if (const AVFrameSideData* sd =
             av_frame_get_side_data(frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA)) {
@@ -88,7 +87,7 @@ static float ContentPeakNits(const AVFrame* frame, VideoColorMode mode) {
                                  : static_cast<float>(cll->MaxCLL);
     }
     // Implausibly low values would clip ordinary highlights.
-    return (peak > 0.0f) ? std::clamp(peak, 400.0f, 10000.0f) : kDefault;
+    return (peak > 0.0f) ? std::clamp(peak, 400.0f, 10000.0f) : 0.0f;
 }
 
 void FrameConverter::SetColor(const AVFrame* frame, const VideoColorTags& stream,

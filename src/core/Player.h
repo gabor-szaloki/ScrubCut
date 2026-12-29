@@ -308,6 +308,7 @@ private:
     bool m_hasMedia = false;
     bool m_hasAudio = false;
     VideoColorTags m_streamColor;  // fixed while open; read by the workers
+    std::atomic<float> m_contentPeakNits{0.0f};  // last PQ peak seen, 0 = none
     // Color of the displayed frame (main thread only).
     VideoColorTags m_videoColorTags;
     VideoColorMode m_videoColorMode = VideoColorMode::SDR;

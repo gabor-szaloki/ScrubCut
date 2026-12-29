@@ -82,6 +82,7 @@ bool Player::Open(const std::string& path) {
 
     // Go by the stream's color tags until the first frame lands with its own.
     m_streamColor = {};
+    m_contentPeakNits = 0.0f;
     if (AVCodecParameters* vpar = m_demuxer.GetVideoCodecParams())
         m_streamColor = {vpar->color_trc, vpar->color_primaries};
     SetVideoColor(m_streamColor);
@@ -906,6 +907,12 @@ VideoFramePtr Player::PrepareFrame(FrameConverter& conv, AVFrame* frame) {
         if (!conv.ConvertInto(frame, m_streamColor, *cf))
             return nullptr;
     }
+    // The decoder can lose the metadata on a flush, so after a seek frames may
+    // lack it. Go by the last known value, or brightness would jump.
+    if (cf->peakNits > 0.0f)
+        m_contentPeakNits.store(cf->peakNits, std::memory_order_relaxed);
+    else
+        cf->peakNits = m_contentPeakNits.load(std::memory_order_relaxed);
     cf->pts = frame->pts;
     cf->keyframe = (frame->flags & AV_FRAME_FLAG_KEY) != 0;
     return cf;

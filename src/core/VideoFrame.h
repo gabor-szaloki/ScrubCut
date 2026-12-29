@@ -52,9 +52,10 @@ struct VideoFrame {
     VideoColorTags colorTags;
     VideoColorMode colorMode = VideoColorMode::SDR;
     VideoColorPrimaries colorPrimaries = VideoColorPrimaries::BT2020;
-    // HDR: brightest level the content is graded for. Displays that can't reach
-    // it compress highlights to fit.
-    float peakNits = 1000.0f;
+    // HDR: brightest level the content is graded for, 0 if the frame doesn't say.
+    // Displays that can't reach it compress highlights to fit.
+    static constexpr float kDefaultPeakNits = 1000.0f;
+    float peakNits = 0.0f;
 
     bool keyframe = false;  // GOP boundary — drives the frame cache's window policy
 
