@@ -935,9 +935,39 @@ bool Exporter::ExportSegmentStreamCopy(const std::string& inputPath,
     std::vector<int64_t> lastOutDts(inFmt->nb_streams, AV_NOPTS_VALUE);
     // Program streams: start at the first proper keyframe. What's read before it
     // is a cut-off frame that got the keyframe's dts, and earlier audio, which
-    // these files store well behind the video.
-    const bool skipLeading = videoInIdx >= 0 && demuxer.SeeksAheadOfKeyframe();
+    // these files store well behind the video. Look it up first, as audio
+    // belonging to it can also come ahead of it.
     int64_t firstKeyPts = AV_NOPTS_VALUE;
+    int64_t firstKeyDts = AV_NOPTS_VALUE;
+    if (videoInIdx >= 0 && demuxer.SeeksAheadOfKeyframe()) {
+        const AVStream* st = inFmt->streams[videoInIdx];
+        int videoPackets = 0;
+        bool needPts = false;  // found it, but it has no pts
+        while ((firstKeyDts == AV_NOPTS_VALUE || needPts) && !m_cancel &&
+               demuxer.ReadPacket(pkt) >= 0) {
+            if (pkt->stream_index == videoInIdx && pkt->dts != AV_NOPTS_VALUE) {
+                videoPackets++;
+                const bool hasPts = pkt->pts != AV_NOPTS_VALUE;
+                if (needPts) {
+                    // In MPEG-1/2 a reference frame is shown when the next one is
+                    // decoded, after the B-frames (pts == dts) in between.
+                    if (!hasPts || pkt->pts != pkt->dts) {
+                        firstKeyPts = pkt->dts;
+                        needPts = false;
+                    }
+                } else if ((pkt->flags & AV_PKT_FLAG_KEY) && (hasPts || videoPackets > 2)) {
+                    // Without a pts it's only trustworthy once past the cut-off part.
+                    firstKeyDts = pkt->dts;
+                    firstKeyPts = hasPts ? pkt->pts
+                        : pkt->dts + st->codecpar->video_delay * std::max<int64_t>(pkt->duration, 0);
+                    needPts = !hasPts;
+                }
+            }
+            av_packet_unref(pkt);
+        }
+        demuxer.Seek(range.startSec);
+    }
+    bool skipLeading = (firstKeyDts != AV_NOPTS_VALUE);
     bool done = false;
     while (!done && !m_cancel) {
         const bool leadIn = !subLeadIns.empty();
@@ -962,18 +992,18 @@ bool Exporter::ExportSegmentStreamCopy(const std::string& inputPath,
             av_packet_unref(pkt);
             continue;
         }
-        if (skipLeading && !leadIn) {
-            const bool hasPts = pkt->pts != AV_NOPTS_VALUE;
+        if (firstKeyDts != AV_NOPTS_VALUE && !leadIn) {
             bool skip = false;
             if (inIdx == videoInIdx) {
-                if (firstKeyPts == AV_NOPTS_VALUE && hasPts && (pkt->flags & AV_PKT_FLAG_KEY))
-                    firstKeyPts = pkt->pts;
-                skip = (firstKeyPts == AV_NOPTS_VALUE);
-            } else {
-                const int64_t from = (firstKeyPts != AV_NOPTS_VALUE)
-                    ? av_rescale_q(firstKeyPts, vtb, inFmt->streams[inIdx]->time_base)
-                    : segStart[inIdx];
-                skip = hasPts && pkt->pts + pkt->duration <= from;
+                if (skipLeading && (pkt->flags & AV_PKT_FLAG_KEY) && pkt->dts == firstKeyDts &&
+                    (pkt->pts == firstKeyPts || pkt->pts == AV_NOPTS_VALUE)) {
+                    pkt->pts = firstKeyPts;
+                    skipLeading = false;
+                }
+                skip = skipLeading;
+            } else if (pkt->pts != AV_NOPTS_VALUE) {
+                skip = pkt->pts + pkt->duration <=
+                       av_rescale_q(firstKeyPts, vtb, inFmt->streams[inIdx]->time_base);
             }
             if (skip) {
                 av_packet_unref(pkt);

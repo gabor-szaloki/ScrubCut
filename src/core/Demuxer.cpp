@@ -156,6 +156,7 @@ int64_t Demuxer::FindKeyframeBefore(int64_t ts) {
         if (av_seek_frame(m_fmtCtx, m_videoStreamIdx, from, AVSEEK_FLAG_BACKWARD) < 0)
             break;
         int ret;
+        int videoPackets = 0;
         while ((ret = av_read_frame(m_fmtCtx, pkt)) >= 0) {
             const bool video = (pkt->stream_index == m_videoStreamIdx);
             const int64_t pts = pkt->pts;
@@ -164,12 +165,17 @@ int64_t Demuxer::FindKeyframeBefore(int64_t ts) {
             av_packet_unref(pkt);
             if (!video || dts == AV_NOPTS_VALUE) continue;
             if (dts > until) break;
+            videoPackets++;
             // Return a dts, as that's what these demuxers search by. In PS a
             // frame can start inside the previous frame's pack; reading from
             // there gives it no pts and a wrong dts. So skip those (an earlier
             // pass start gets them right), and land a little early. The dts of
             // the packets before it can't be used: they aren't always lower.
-            if (isKey && pts != AV_NOPTS_VALUE && pts <= ts)
+            // Further in, a missing pts just means the file has none there. The
+            // dts is right then, and the pts at most a few frames later.
+            const bool shownByTs = (pts != AV_NOPTS_VALUE)
+                ? pts <= ts : videoPackets > 2 && dts + second / 4 <= ts;
+            if (isKey && shownByTs)
                 keyframe = m_isProgramStream ? dts - second / 4 : dts;
         }
         if (keyframe != AV_NOPTS_VALUE) break;
