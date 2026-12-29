@@ -30,6 +30,10 @@ public:
     // Seek to the given timestamp (in seconds). Seeks to the keyframe at or before the target.
     bool Seek(double seconds);
 
+    // Whether Seek lands a little ahead of the keyframe, so that the first packets
+    // can be cut-off frames with misplaced timestamps (program streams).
+    bool SeeksAheadOfKeyframe() const { return m_isProgramStream; }
+
     AVFormatContext* GetFormatContext() const { return m_fmtCtx; }
     int GetVideoStreamIndex() const { return m_videoStreamIdx; }
     int GetAudioStreamIndex() const { return m_audioStreamIdx; }

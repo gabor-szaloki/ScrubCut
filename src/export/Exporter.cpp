@@ -932,6 +932,12 @@ bool Exporter::ExportSegmentStreamCopy(const std::string& inputPath,
     // Read and write packets
     AVPacket* pkt = av_packet_alloc();
     std::vector<int64_t> lastDts(inFmt->nb_streams, AV_NOPTS_VALUE);
+    std::vector<int64_t> lastOutDts(inFmt->nb_streams, AV_NOPTS_VALUE);
+    // Program streams: start at the first proper keyframe. What's read before it
+    // is a cut-off frame that got the keyframe's dts, and earlier audio, which
+    // these files store well behind the video.
+    const bool skipLeading = videoInIdx >= 0 && demuxer.SeeksAheadOfKeyframe();
+    int64_t firstKeyPts = AV_NOPTS_VALUE;
     bool done = false;
     while (!done && !m_cancel) {
         const bool leadIn = !subLeadIns.empty();
@@ -955,6 +961,24 @@ bool Exporter::ExportSegmentStreamCopy(const std::string& inputPath,
         if (outIdx < 0) {
             av_packet_unref(pkt);
             continue;
+        }
+        if (skipLeading && !leadIn) {
+            const bool hasPts = pkt->pts != AV_NOPTS_VALUE;
+            bool skip = false;
+            if (inIdx == videoInIdx) {
+                if (firstKeyPts == AV_NOPTS_VALUE && hasPts && (pkt->flags & AV_PKT_FLAG_KEY))
+                    firstKeyPts = pkt->pts;
+                skip = (firstKeyPts == AV_NOPTS_VALUE);
+            } else {
+                const int64_t from = (firstKeyPts != AV_NOPTS_VALUE)
+                    ? av_rescale_q(firstKeyPts, vtb, inFmt->streams[inIdx]->time_base)
+                    : segStart[inIdx];
+                skip = hasPts && pkt->pts + pkt->duration <= from;
+            }
+            if (skip) {
+                av_packet_unref(pkt);
+                continue;
+            }
         }
         const int64_t endPts = segEnd[inIdx];
         const bool isSub = inFmt->streams[inIdx]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE;
@@ -1074,6 +1098,17 @@ bool Exporter::ExportSegmentStreamCopy(const std::string& inputPath,
             if (pkt->dts != AV_NOPTS_VALUE)
                 pkt->dts = static_cast<int64_t>(std::llround(static_cast<double>(pkt->dts) * speedInv));
             pkt->duration = static_cast<int64_t>(std::llround(static_cast<double>(pkt->duration) * speedInv));
+        }
+
+        // Muxers refuse a dts that doesn't increase, which some sources have.
+        // Nudge it forward like the ffmpeg CLI does, rather than fail.
+        if (pkt->dts != AV_NOPTS_VALUE && !isSub) {
+            const int64_t last = lastOutDts[inIdx];
+            if (last != AV_NOPTS_VALUE && pkt->dts <= last) {
+                pkt->dts = last + 1;
+                if (pkt->pts != AV_NOPTS_VALUE) pkt->pts = std::max(pkt->pts, pkt->dts);
+            }
+            lastOutDts[inIdx] = pkt->dts;
         }
 
         // Update progress within segment. Output timestamps are post-speed
