@@ -19,7 +19,7 @@ cbuffer TonemapParams : register(b0, space3) {
     float uExposure;
     int uOutputMode;  // 0 = SDR (tone-map to [0,1]), 1 = HDR passthrough
     float uHeadroom;  // display headroom in SDR-white units (>= 1), passthrough only
-    float uSdrWhite;  // OS SDR white in scRGB units (80-nit multiples), passthrough only
+    float uWhiteNits; // content nits shown at SDR white, passthrough only
     int uInput;       // 0 = RGB, 1 = planar Y/U/V, 2 = Y + interleaved UV
     float4 uChroma;   // chroma uv = luma uv * xy + zw (subsampling and siting)
     float4 uToRGB[3]; // R'G'B' = dot(row, (Y, U, V, 1))
@@ -175,14 +175,14 @@ float4 main(float2 vUV : TEXCOORD0) : SV_Target {
 
     rgb = max(rgb, 0.0);
 
-    // HDR passthrough (HDR display): absolute-nits mapping — content nits stay
-    // content nits on screen, independent of the OS SDR brightness slider. The
-    // scene's unit is "SDR white", which the composite pass scales by
-    // uSdrWhite, so dividing by it here cancels that out. Highlights that
+    // HDR passthrough (HDR display): the scene's unit is "SDR white", so scale
+    // by the content level that belongs there (see App::ProcessVideoFrame).
+    // Windows: the actual SDR white, which keeps content nits absolute. macOS:
+    // the 203-nit HDR reference white. Highlights that
     // exceed the display's headroom get a soft rolloff; extended-sRGB encoded
     // unclamped for the FP16 scene target. No tone-mapping operator applies.
     if (uOutputMode == 1) {
-        rgb = rgb / (80.0 * uSdrWhite) * uExposure;
+        rgb = rgb / uWhiteNits * uExposure;
         const float knee = 0.75 * uHeadroom;  // rolloff starts at 75% of peak
         float hk = max(uHeadroom - knee, 1e-4);
         float3 excess = max(rgb - knee, 0.0);

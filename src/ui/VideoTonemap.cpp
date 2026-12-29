@@ -15,7 +15,7 @@ struct TonemapParams {
     float exposure;
     int32_t outputMode;  // 0 = SDR tone-map, 1 = HDR passthrough
     float headroom;      // display headroom in SDR-white units
-    float sdrWhite;      // OS SDR white in scRGB units (passthrough only)
+    float whiteNits;     // content nits shown at SDR white (passthrough only)
     int32_t input;       // 0 = RGB, 1 = planar YUV, 2 = Y + interleaved UV
     float chroma[4];     // luma uv -> chroma uv: scale xy, offset zw
     float toRGB[3][4];
@@ -181,7 +181,7 @@ bool VideoTonemap::EnsureTarget(int width, int height, SDL_GPUTextureFormat form
 void VideoTonemap::RecordRenderPass(SDL_GPUCommandBuffer* cmd, const VideoSource& src,
                                     VideoColorMode mode, VideoColorPrimaries primaries,
                                     Tonemapper tonemapper, bool hdrPassthrough,
-                                    float headroom, float sdrWhite) {
+                                    float headroom, float whiteNits) {
     TonemapParams params = {};
     params.transfer = (mode == VideoColorMode::SDR) ? 2 : (mode == VideoColorMode::HDR_HLG) ? 1 : 0;
     params.primaries = static_cast<int32_t>(primaries);
@@ -189,7 +189,7 @@ void VideoTonemap::RecordRenderPass(SDL_GPUCommandBuffer* cmd, const VideoSource
     params.exposure = 1.0f;
     params.outputMode = hdrPassthrough ? 1 : 0;
     params.headroom = headroom;
-    params.sdrWhite = sdrWhite;
+    params.whiteNits = whiteNits;
     if (src.isYUV) {
         params.input = (src.yuv.planes == 2) ? 2 : 1;
         ChromaMapping(src.width, src.yuv.log2ChromaW, src.yuv.chromaPosX,
@@ -223,15 +223,15 @@ void VideoTonemap::RecordRenderPass(SDL_GPUCommandBuffer* cmd, const VideoSource
 SDL_GPUTexture* VideoTonemap::Process(const VideoSource& src, VideoColorMode mode,
                                       VideoColorPrimaries primaries,
                                       Tonemapper tonemapper, bool hdrPassthrough,
-                                      float headroom, float sdrWhite) {
+                                      float headroom, float whiteNits) {
     PROFILE_SCOPE();
-    return Render(src, mode, primaries, tonemapper, hdrPassthrough, headroom, sdrWhite,
+    return Render(src, mode, primaries, tonemapper, hdrPassthrough, headroom, whiteNits,
                   src.width, src.height);
 }
 
 SDL_GPUTexture* VideoTonemap::Render(const VideoSource& src, VideoColorMode mode,
                                      VideoColorPrimaries primaries, Tonemapper tonemapper,
-                                     bool hdrPassthrough, float headroom, float sdrWhite,
+                                     bool hdrPassthrough, float headroom, float whiteNits,
                                      int targetW, int targetH) {
     if (!m_ready || !src || src.width <= 0 || src.height <= 0)
         return nullptr;
@@ -248,7 +248,7 @@ SDL_GPUTexture* VideoTonemap::Render(const VideoSource& src, VideoColorMode mode
         return nullptr;
     }
     RecordRenderPass(cmd, src, mode, primaries, tonemapper, hdrPassthrough, headroom,
-                     sdrWhite);
+                     whiteNits);
     SDL_SubmitGPUCommandBuffer(cmd);
 
     return m_outTex;
@@ -356,7 +356,7 @@ int VideoTonemap::StartRender(const VideoFrame& frame, Tonemapper tonemapper, in
         h = (h + 1) / 2;
     }
     SDL_GPUTexture* result = Render(m_upload.Source(), frame.colorMode, frame.colorPrimaries,
-                                    tonemapper, false, 1.0f, 1.0f, w, h);
+                                    tonemapper, false, 1.0f, 80.0f, w, h);
     if (!result)
         return -1;
 

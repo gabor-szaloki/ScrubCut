@@ -4605,9 +4605,19 @@ bool App::EnsureVideoPass() {
 }
 
 void App::ProcessVideoFrame() {
+    // Content brightness that belongs at SDR white on an HDR display.
+#ifdef __APPLE__
+    // EDR has no absolute scale (white follows the brightness slider), and macOS
+    // shows PQ and HLG with their 203-nit reference white at SDR white.
+    const float whiteNits = 203.0f;
+#else
+    // Windows HDR is absolute. This cancels the composite pass's SDR white
+    // scaling, so content nits stay nits whatever the SDR brightness setting.
+    const float whiteNits = 80.0f * m_sdrWhite;
+#endif
     m_displayTexture = m_tonemap.Process(m_videoTexture.Source(), m_videoColorMode,
                                          m_player.GetVideoColorPrimaries(), m_tonemapper,
-                                         m_swapchainHDR, m_hdrHeadroom, m_sdrWhite);
+                                         m_swapchainHDR, m_hdrHeadroom, whiteNits);
     m_lastProcessedTonemapper = m_tonemapper;
     m_lastProcessedHDROut = m_swapchainHDR;
     m_lastProcessedHeadroom = m_hdrHeadroom;

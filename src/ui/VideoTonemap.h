@@ -36,9 +36,8 @@ public:
     // an RGBA8 texture (extended-sRGB values clamped to [0,1]). With it true
     // (HDR output active): linear light with a soft rolloff at `headroom`
     // (display peak in SDR-white units), extended-sRGB encoded unclamped into
-    // an FP16 texture; the operator is ignored, and dividing by `sdrWhite`
-    // (OS SDR white in scRGB units) pre-cancels the composite pass's
-    // paper-white scaling so content nits stay display-absolute.
+    // an FP16 texture, with content at `whiteNits` landing on SDR white; the
+    // operator is ignored.
     // Returns nullptr if not ready or on error. The returned handle stays valid
     // until the next Process() with a different size or output format,
     // Shutdown(), or destruction; the render is submitted on its own command
@@ -47,7 +46,7 @@ public:
     SDL_GPUTexture* Process(const VideoSource& src, VideoColorMode mode,
                             VideoColorPrimaries primaries, Tonemapper tonemapper,
                             bool hdrPassthrough = false, float headroom = 1.0f,
-                            float sdrWhite = 1.0f);
+                            float whiteNits = 80.0f);
 
     // Convert a frame into 8-bit RGBA on the CPU side (`dst`, `dstPitch` bytes
     // per row, top row first) — the export path — resized to `dstW` x `dstH`
@@ -72,14 +71,14 @@ private:
 
     SDL_GPUTexture* Render(const VideoSource& src, VideoColorMode mode,
                            VideoColorPrimaries primaries, Tonemapper tonemapper,
-                           bool hdrPassthrough, float headroom, float sdrWhite,
+                           bool hdrPassthrough, float headroom, float whiteNits,
                            int targetW, int targetH);
     bool EnsureTarget(int width, int height, SDL_GPUTextureFormat format);
     // Record the fullscreen pass rendering `src` into m_outTex.
     void RecordRenderPass(SDL_GPUCommandBuffer* cmd, const VideoSource& src,
                           VideoColorMode mode, VideoColorPrimaries primaries,
                           Tonemapper tonemapper, bool hdrPassthrough, float headroom,
-                          float sdrWhite);
+                          float whiteNits);
 
     bool m_ready = false;
     SDL_GPUDevice* m_device = nullptr;
