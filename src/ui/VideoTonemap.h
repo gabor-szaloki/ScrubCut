@@ -34,8 +34,8 @@ public:
     // after `mode`. For HDR sources, with
     // `hdrPassthrough` false: SDR tone-mapping with the selected operator into
     // an RGBA8 texture (extended-sRGB values clamped to [0,1]). With it true
-    // (HDR output active): linear light with a soft rolloff at `headroom`
-    // (display peak in SDR-white units), extended-sRGB encoded unclamped into
+    // (HDR output active): linear light with highlights compressed to fit
+    // `headroom` (display peak in SDR-white units), extended-sRGB encoded unclamped into
     // an FP16 texture, with content at `whiteNits` landing on SDR white; the
     // operator is ignored.
     // Returns nullptr if not ready or on error. The returned handle stays valid

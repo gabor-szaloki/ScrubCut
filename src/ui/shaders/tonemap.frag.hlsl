@@ -16,7 +16,7 @@ cbuffer TonemapParams : register(b0, space3) {
     int uTransfer;    // 0 = PQ, 1 = HLG, 2 = SDR (output as is)
     int uPrimaries;   // matches the VideoColorPrimaries enum: 0=709, 1=2020, 2=P3
     int uTonemapper;  // matches the Tonemapper enum
-    float uExposure;
+    float uPeakNits;  // brightest content level, passthrough only
     int uOutputMode;  // 0 = SDR (tone-map to [0,1]), 1 = HDR passthrough
     float uHeadroom;  // display headroom in SDR-white units (>= 1), passthrough only
     float uWhiteNits; // content nits shown at SDR white, passthrough only
@@ -36,6 +36,38 @@ float3 pqEotf(float3 e) {
     float3 num = max(ep - c1, 0.0);
     float3 den = c2 - c3 * ep;
     return pow(num / den, 1.0 / m1);
+}
+
+// Inverse of pqEotf.
+float pqInvEotf(float y) {
+    const float m1 = 0.1593017578125;
+    const float m2 = 78.84375;
+    const float c1 = 0.8359375;
+    const float c2 = 18.8515625;
+    const float c3 = 18.6875;
+    float p = pow(max(y, 0.0), m1);
+    return pow((c1 + c2 * p) / (1.0 + c3 * p), m2);
+}
+
+// ITU-R BT.2390 EETF: fit content graded for `src` nits onto a display that
+// reaches `dst`, by rolling off highlights in PQ space. Identity up to a knee,
+// and everywhere if the display is bright enough. The knee starts earlier than
+// in the report (offset 1.0, not 0.5), like mpv/libplacebo by default: it leaves
+// highlights more contrast.
+float bt2390(float nits, float src, float dst) {
+    const float kKneeOffset = 1.0;
+    float srcPq = pqInvEotf(src / 10000.0);
+    float peak = pqInvEotf(dst / 10000.0) / srcPq;
+    float knee = max((1.0 + kKneeOffset) * peak - kKneeOffset, 0.0);
+    float x = min(pqInvEotf(nits / 10000.0) / srcPq, 1.0);
+    if (peak >= 1.0 || x <= knee)
+        return nits;
+    float t = (x - knee) / (1.0 - knee);
+    float t2 = t * t;
+    float t3 = t2 * t;
+    x = (2.0 * t3 - 3.0 * t2 + 1.0) * knee + (t3 - 2.0 * t2 + t) * (1.0 - knee)
+        + (-2.0 * t3 + 3.0 * t2) * peak;
+    return pqEotf((x * srcPq).xxx).x * 10000.0;
 }
 
 // HLG inverse-OETF (encoded [0,1] -> scene linear [0,1]).
@@ -178,20 +210,20 @@ float4 main(float2 vUV : TEXCOORD0) : SV_Target {
     // HDR passthrough (HDR display): the scene's unit is "SDR white", so scale
     // by the content level that belongs there (see App::ProcessVideoFrame).
     // Windows: the actual SDR white, which keeps content nits absolute. macOS:
-    // the 203-nit HDR reference white. Highlights that
-    // exceed the display's headroom get a soft rolloff; extended-sRGB encoded
-    // unclamped for the FP16 scene target. No tone-mapping operator applies.
+    // the 203-nit HDR reference white. Highlights beyond the display's headroom
+    // are compressed by the brightest channel, all three by the same factor, so
+    // they keep their hue. Extended-sRGB encoded unclamped for the FP16 scene
+    // target. No tone-mapping operator applies.
     if (uOutputMode == 1) {
-        rgb = rgb / uWhiteNits * uExposure;
-        const float knee = 0.75 * uHeadroom;  // rolloff starts at 75% of peak
-        float hk = max(uHeadroom - knee, 1e-4);
-        float3 excess = max(rgb - knee, 0.0);
-        rgb = min(rgb, knee) + excess * hk / (excess + hk);  // asymptote: uHeadroom
+        float m = max(rgb.r, max(rgb.g, rgb.b));
+        float limit = uHeadroom * uWhiteNits;
+        rgb *= min(bt2390(m, uPeakNits, limit), limit) / max(m, 1e-6);
+        rgb /= uWhiteNits;
         return float4(srgbExt(rgb), 1.0);
     }
 
     // Scale nits into the operators' working range (1.0 ~= SDR diffuse white).
-    rgb = rgb / 200.0 * uExposure;
+    rgb = rgb / 200.0;
 
     // AgX outputs display-encoded values; the others output linear and take the
     // sRGB OETF below.

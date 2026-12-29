@@ -12,6 +12,7 @@ struct VideoSource {
     int height = 0;
     bool isYUV = false;
     YUVLayout yuv;  // valid when isYUV
+    float peakNits = 1000.0f;  // see VideoFrame
 
     explicit operator bool() const { return planes[0] != nullptr; }
 };

@@ -2,9 +2,11 @@
 #include "util/Log.h"
 #include "util/Profiler.h"
 
+#include <algorithm>
 #include <cstring>
 
 extern "C" {
+#include <libavutil/mastering_display_metadata.h>
 #include <libavutil/pixdesc.h>
 }
 
@@ -65,6 +67,30 @@ FrameConverter::~FrameConverter() {
         sws_freeContext(m_swsCtx);
 }
 
+// HLG is relative, and we decode it for its nominal 1000 nits. PQ is absolute up
+// to 10000: go by the file's metadata, or else a typical grade.
+static float ContentPeakNits(const AVFrame* frame, VideoColorMode mode) {
+    constexpr float kDefault = 1000.0f;
+    if (mode != VideoColorMode::HDR_PQ)
+        return kDefault;
+    float peak = 0.0f;
+    if (const AVFrameSideData* sd =
+            av_frame_get_side_data(frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA)) {
+        const auto* md = reinterpret_cast<const AVMasteringDisplayMetadata*>(sd->data);
+        if (md->has_luminance)
+            peak = static_cast<float>(av_q2d(md->max_luminance));
+    }
+    if (const AVFrameSideData* sd =
+            av_frame_get_side_data(frame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL)) {
+        const auto* cll = reinterpret_cast<const AVContentLightMetadata*>(sd->data);
+        if (cll->MaxCLL > 0)
+            peak = (peak > 0.0f) ? std::min(peak, static_cast<float>(cll->MaxCLL))
+                                 : static_cast<float>(cll->MaxCLL);
+    }
+    // Implausibly low values would clip ordinary highlights.
+    return (peak > 0.0f) ? std::clamp(peak, 400.0f, 10000.0f) : kDefault;
+}
+
 void FrameConverter::SetColor(const AVFrame* frame, const VideoColorTags& stream,
                               VideoFrame& dst) {
     dst.colorTags = stream;
@@ -86,6 +112,7 @@ void FrameConverter::SetColor(const AVFrame* frame, const VideoColorTags& stream
 
     dst.colorMode = ColorModeForTransfer(dst.colorTags.transfer);
     dst.colorPrimaries = PrimariesForTag(dst.colorTags.primaries);
+    dst.peakNits = ContentPeakNits(frame, dst.colorMode);
 }
 
 bool FrameConverter::ConvertInto(const AVFrame* frame, const VideoColorTags& stream,

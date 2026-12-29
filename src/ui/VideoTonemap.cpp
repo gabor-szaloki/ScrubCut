@@ -12,7 +12,7 @@ struct TonemapParams {
     int32_t transfer;    // 0 = PQ, 1 = HLG, 2 = SDR
     int32_t primaries;   // VideoColorPrimaries
     int32_t tonemapper;  // Tonemapper
-    float exposure;
+    float peakNits;      // content peak (passthrough only)
     int32_t outputMode;  // 0 = SDR tone-map, 1 = HDR passthrough
     float headroom;      // display headroom in SDR-white units
     float whiteNits;     // content nits shown at SDR white (passthrough only)
@@ -186,7 +186,7 @@ void VideoTonemap::RecordRenderPass(SDL_GPUCommandBuffer* cmd, const VideoSource
     params.transfer = (mode == VideoColorMode::SDR) ? 2 : (mode == VideoColorMode::HDR_HLG) ? 1 : 0;
     params.primaries = static_cast<int32_t>(primaries);
     params.tonemapper = static_cast<int32_t>(tonemapper);
-    params.exposure = 1.0f;
+    params.peakNits = src.peakNits;
     params.outputMode = hdrPassthrough ? 1 : 0;
     params.headroom = headroom;
     params.whiteNits = whiteNits;

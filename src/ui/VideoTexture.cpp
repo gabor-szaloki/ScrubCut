@@ -186,6 +186,7 @@ bool VideoTexture::Upload(SDL_GPUDevice* device, const VideoFrame& frame) {
     m_source.height = frame.height;
     m_source.isYUV = frame.IsYUV();
     m_source.yuv = frame.yuv;
+    m_source.peakNits = frame.peakNits;
     return true;
 }
 
