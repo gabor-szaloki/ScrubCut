@@ -2,6 +2,7 @@
 #include "util/CommandLine.h"
 #include "util/Profiler.h"
 #include "export/Exporter.h"
+#include "util/FFmpegUtils.h"
 #include "util/GPUDevice.h"
 #include "util/Log.h"
 
@@ -9,6 +10,8 @@
 #include <SDL3/SDL_main.h>
 
 #include <chrono>
+#include <cstdarg>
+#include <cstring>
 #include <filesystem>
 #include <optional>
 #include <thread>
@@ -122,8 +125,18 @@ static int RunExportFrame(int argc, char* argv[]) {
     return 0;
 }
 
+// FFmpeg's log output, minus a false alarm. Seeking in Dolby Vision HEVC (e.g.
+// iPhone recordings) skips the undecodable frames after the keyframe, but the
+// decoder keeps their metadata and warns about it, several times per seek.
+static void FFmpegLog(void* ctx, int level, const char* fmt, va_list args) {
+    if (strncmp(fmt, "Multiple Dolby Vision RPUs found in one AU", 42) == 0)
+        return;
+    av_log_default_callback(ctx, level, fmt, args);
+}
+
 int main(int argc, char* argv[]) {
     CommandLine::Get().Init(argc, argv);
+    av_log_set_callback(FFmpegLog);
 
     // Arm the Tracy profiler before anything else runs so a waiting viewer
     // (tracy-profiler -a 127.0.0.1) can catch the startup flow. The on-demand
