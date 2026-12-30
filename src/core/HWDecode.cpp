@@ -20,11 +20,6 @@ constexpr AVHWDeviceType kDeviceType = AV_HWDEVICE_TYPE_NONE;
 constexpr AVPixelFormat kPixelFormat = AV_PIX_FMT_NONE;
 #endif
 
-// H.264 is cheap to decode in software, and seeks there beat hardware (which is
-// slow to react after a pause) unless the frames or the bitrate are large.
-constexpr int64_t kH264MinPixels = 2560 * 1440 + 1;
-constexpr int64_t kH264MinBitRate = 60'000'000;
-
 std::mutex s_mutex;
 bool s_started = false;
 std::future<AVBufferRef*> s_pending;
@@ -55,7 +50,7 @@ AVPixelFormat PixelFormat() {
     return kPixelFormat;
 }
 
-bool ShouldUse(const AVCodecParameters* par, int64_t bitRate) {
+bool ShouldUse(const AVCodecParameters* par) {
     if (!par || kDeviceType == AV_HWDEVICE_TYPE_NONE || CommandLine::Get().HasFlag("-swdecode"))
         return false;
 
@@ -71,13 +66,7 @@ bool ShouldUse(const AVCodecParameters* par, int64_t bitRate) {
     if (par->format != AV_PIX_FMT_YUV420P && par->format != AV_PIX_FMT_YUVJ420P &&
         par->format != AV_PIX_FMT_YUV420P10)
         return false;
-    if ((par->width | par->height) & 1)
-        return false;
-
-    if (CommandLine::Get().HasFlag("-hwdecode") || par->codec_id != AV_CODEC_ID_H264)
-        return true;
-    return static_cast<int64_t>(par->width) * par->height >= kH264MinPixels ||
-           bitRate >= kH264MinBitRate;
+    return ((par->width | par->height) & 1) == 0;
 }
 
 void WarmUp() {

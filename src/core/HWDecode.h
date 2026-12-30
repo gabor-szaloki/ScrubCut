@@ -10,9 +10,8 @@ namespace HWDecode {
 // Frame format of the platform's decode API, AV_PIX_FMT_NONE if there is none.
 AVPixelFormat PixelFormat();
 
-// Whether to decode this stream in hardware. `bitRate` is in bits per second,
-// 0 if unknown. -hwdecode / -swdecode force it either way.
-bool ShouldUse(const AVCodecParameters* par, int64_t bitRate);
+// Whether to decode this stream in hardware. -swdecode turns it off.
+bool ShouldUse(const AVCodecParameters* par);
 
 // Start creating the device in the background, as it can take over 100 ms.
 void WarmUp();

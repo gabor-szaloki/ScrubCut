@@ -78,8 +78,7 @@ bool Player::Open(const std::string& path) {
     if (!m_demuxer.Open(path))
         return false;
 
-    const bool hardware =
-        HWDecode::ShouldUse(m_demuxer.GetVideoCodecParams(), m_demuxer.GetVideoBitRate());
+    const bool hardware = HWDecode::ShouldUse(m_demuxer.GetVideoCodecParams());
     if (!m_videoDecoder.Open(m_demuxer.GetVideoCodecParams(), /*quiet=*/false, hardware))
         return false;
 

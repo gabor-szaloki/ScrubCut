@@ -239,9 +239,3 @@ double Demuxer::GetVideoFrameRate() const {
         return 0.0;
     return av_q2d(fr);
 }
-
-int64_t Demuxer::GetVideoBitRate() const {
-    const AVCodecParameters* par = GetVideoCodecParams();
-    if (!par) return 0;
-    return par->bit_rate > 0 ? par->bit_rate : m_fmtCtx->bit_rate;
-}
