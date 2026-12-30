@@ -131,13 +131,45 @@ void VideoDecoder::Close() {
 }
 
 AVPixelFormat VideoDecoder::ChooseFormat(AVCodecContext* ctx, const AVPixelFormat* formats) {
+    auto* self = static_cast<VideoDecoder*>(ctx->opaque);
     for (const AVPixelFormat* f = formats; *f != AV_PIX_FMT_NONE; ++f)
-        if (*f == HWDecode::PixelFormat())
+        if (*f == HWDecode::PixelFormat() && !self->LosesCropOffset(ctx))
             return *f;
-    // Not offered, or offered and failed. The codec could go on in software, but
-    // single-threaded (and AV1 not at all), so stop it and open a proper one.
-    static_cast<VideoDecoder*>(ctx->opaque)->m_formatRejected = true;
+    // Not offered, offered and failed, or known to go wrong. The codec could go
+    // on in software, but single-threaded (and AV1 not at all), so stop it and
+    // open a proper one.
+    self->m_formatRejected = true;
     return AV_PIX_FMT_NONE;
+}
+
+bool VideoDecoder::LosesCropOffset(const AVCodecContext* ctx) const {
+#ifdef __APPLE__
+    if (m_replay.empty() || (ctx->width == ctx->coded_width && ctx->height == ctx->coded_height))
+        return false;
+    PROFILE_SCOPE();
+    // The hardware frames don't tell, so look at the picture being decoded in
+    // software, minus the slow parts.
+    bool offset = false;
+    const AVCodec* codec = avcodec_find_decoder(m_params->codec_id);
+    AVCodecContext* sw = codec ? avcodec_alloc_context3(codec) : nullptr;
+    AVFrame* frame = av_frame_alloc();
+    if (sw && frame && avcodec_parameters_to_context(sw, m_params) >= 0) {
+        sw->thread_count = 1;
+        sw->apply_cropping = 0;
+        sw->skip_loop_filter = AVDISCARD_ALL;
+        sw->skip_idct = AVDISCARD_ALL;
+        if (avcodec_open2(sw, codec, nullptr) >= 0 &&
+            avcodec_send_packet(sw, m_replay.back()) >= 0 &&
+            avcodec_send_packet(sw, nullptr) >= 0 && avcodec_receive_frame(sw, frame) >= 0)
+            offset = frame->crop_left || frame->crop_top;
+    }
+    av_frame_free(&frame);
+    avcodec_free_context(&sw);
+    return offset;
+#else
+    (void)ctx;
+    return false;  // D3D12 frames do tell, see ReceiveFromCodec
+#endif
 }
 
 bool VideoDecoder::IsHardwareFailure(int ret) const {
@@ -248,6 +280,7 @@ int VideoDecoder::SendToCodec(const AVPacket* pkt) {
 int VideoDecoder::ReceiveFromCodec(AVFrame* frame) {
     int ret = avcodec_receive_frame(m_codecCtx, frame);
     if (ret < 0) return ret;
+#ifdef _WIN32
     // Things FFmpeg's D3D12 decoder gets wrong: it ignores film grain, and makes
     // surfaces too small for pictures that are cropped at the left or top.
     if (m_hardware && (frame->crop_left || frame->crop_top ||
@@ -255,6 +288,7 @@ int VideoDecoder::ReceiveFromCodec(AVFrame* frame) {
         av_frame_unref(frame);
         return AVERROR_PATCHWELCOME;
     }
+#endif
     FinishFrame(frame);
     return 0;
 }
@@ -314,10 +348,21 @@ bool VideoDecoder::Download(AVFrame* frame) {
     if (!frame->hw_frames_ctx) return true;
     PROFILE_SCOPE();
 
-    // Copy into pooled buffers: fresh ones cost as much again in page faults.
     const auto* hw = reinterpret_cast<const AVHWFramesContext*>(frame->hw_frames_ctx->data);
     AVFrame* sw = av_frame_alloc();
     int ret = AVERROR(ENOMEM);
+#ifdef __APPLE__
+    // The CPU can read the decoder's surfaces directly, and VideoToolbox makes
+    // more of them as needed, so just hold on to this one. (They count towards
+    // the system's memory use, not the app's.)
+    if (sw) {
+        sw->format = hw->sw_format;
+        ret = av_hwframe_map(sw, frame, AV_HWFRAME_MAP_READ);
+        if (ret >= 0)
+            ret = av_frame_copy_props(sw, frame);
+    }
+#else
+    // Copy into pooled buffers: fresh ones cost as much again in page faults.
     if (sw) {
         constexpr int kAlign = 64;
         sw->format = hw->sw_format;
@@ -349,6 +394,7 @@ bool VideoDecoder::Download(AVFrame* frame) {
         if (ret >= 0)
             ret = av_frame_copy_props(sw, frame);
     }
+#endif
     if (ret < 0) {
         av_frame_free(&sw);
         if (!DownloadFailed()) {

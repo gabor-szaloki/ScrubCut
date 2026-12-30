@@ -6,6 +6,10 @@
 #include <future>
 #include <mutex>
 
+#ifdef __APPLE__
+#include <VideoToolbox/VideoToolbox.h>
+#endif
+
 extern "C" {
 #include <libavutil/hwcontext.h>
 }
@@ -15,6 +19,9 @@ namespace {
 #ifdef _WIN32
 constexpr AVHWDeviceType kDeviceType = AV_HWDEVICE_TYPE_D3D12VA;
 constexpr AVPixelFormat kPixelFormat = AV_PIX_FMT_D3D12;
+#elif defined(__APPLE__)
+constexpr AVHWDeviceType kDeviceType = AV_HWDEVICE_TYPE_VIDEOTOOLBOX;
+constexpr AVPixelFormat kPixelFormat = AV_PIX_FMT_VIDEOTOOLBOX;
 #else
 constexpr AVHWDeviceType kDeviceType = AV_HWDEVICE_TYPE_NONE;
 constexpr AVPixelFormat kPixelFormat = AV_PIX_FMT_NONE;
@@ -34,6 +41,29 @@ AVBufferRef* CreateDevice() {
         return nullptr;
     }
     return device;
+}
+
+// Whether the machine has a decoder for this codec at all. Where that's cheap to
+// ask; elsewhere VideoDecoder finds out and falls back.
+bool HasDecoder(AVCodecID codec) {
+#ifdef __APPLE__
+    // Must be asked: without hardware, VideoToolbox decodes HEVC on the CPU.
+    CMVideoCodecType type;
+    switch (codec) {
+        case AV_CODEC_ID_H264: type = kCMVideoCodecType_H264; break;
+        case AV_CODEC_ID_HEVC: type = kCMVideoCodecType_HEVC; break;
+        case AV_CODEC_ID_VP9:  type = kCMVideoCodecType_VP9; break;
+        case AV_CODEC_ID_AV1:  type = kCMVideoCodecType_AV1; break;
+        default: return false;
+    }
+    // VP9 is only reported once it's registered.
+    if (__builtin_available(macOS 11.0, *))
+        VTRegisterSupplementalVideoDecoderIfAvailable(type);
+    return VTIsHardwareDecodeSupported(type);
+#else
+    (void)codec;
+    return true;
+#endif
 }
 
 void StartLocked() {
@@ -66,7 +96,22 @@ bool ShouldUse(const AVCodecParameters* par) {
     if (par->format != AV_PIX_FMT_YUV420P && par->format != AV_PIX_FMT_YUVJ420P &&
         par->format != AV_PIX_FMT_YUV420P10)
         return false;
-    return ((par->width | par->height) & 1) == 0;
+    if ((par->width | par->height) & 1)
+        return false;
+
+    if (!HasDecoder(par->codec_id))
+        return false;
+#ifdef __APPLE__
+    // Apple's decoder takes about the same time whatever the bitrate, and FFmpeg
+    // makes it convert every 8-bit picture (to be OpenGL compatible), so seeks
+    // are only faster than in software for the formats that are heavy there.
+    // VP9 varies: software is slow on files without tiles and frame-parallel
+    // mode, which the stream parameters don't tell.
+    return CommandLine::Get().HasFlag("-hwdecode") ||
+           (par->format == AV_PIX_FMT_YUV420P10 && par->codec_id != AV_CODEC_ID_H264);
+#else
+    return true;
+#endif
 }
 
 void WarmUp() {

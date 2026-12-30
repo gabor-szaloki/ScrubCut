@@ -77,6 +77,9 @@ public:
 private:
     bool OpenCodec(bool hardware);
     static AVPixelFormat ChooseFormat(AVCodecContext* ctx, const AVPixelFormat* formats);
+    // Whether FFmpeg's VideoToolbox decoder would show the picture shifted,
+    // because it ignores how much is cropped off at the left and top.
+    bool LosesCropOffset(const AVCodecContext* ctx) const;
     // Whether hardware decoding failed, as opposed to the stream being damaged.
     bool IsHardwareFailure(int ret) const;
     // Replace the hardware decoder with a software one in the same state.
