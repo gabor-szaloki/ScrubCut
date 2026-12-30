@@ -34,7 +34,7 @@ static void Arrow(int d, bool down, bool rep = false) {
 static void Release() { if (held) Arrow(held, false); held = 0; }
 static double Now() { return SDL_GetTicksNS() / 1e6; }
 static double Pct(std::vector<double> v, double p) { if (v.empty()) return 0; std::sort(v.begin(), v.end()); return v[(size_t)(p * (v.size() - 1) + .5)]; }
-static int phase = std::atoi(CommandLine::Get().GetValue("-benchfrom", "0").c_str()) - 1; static bool settling = false; static double t0 = 0, lastReq = 0, lastShown = 0, lastCall = 0, relT = 0, finalT = 0, pos = 0, dir = 1; static int nrand = 0;
+static int phase = -1; static bool settling = false; static double t0 = 0, lastReq = 0, lastShown = 0, lastCall = 0, relT = 0, finalT = 0, pos = 0, dir = 1; static int nrand = 0;
 static std::vector<Req> reqs; static std::vector<double> gaps, ages, calls;
 static double born = 0, shownSec = -1;
 }
@@ -48,7 +48,7 @@ const VideoFrame* ScrubBench::Tick(Player& p_, const VideoFrame* f) {
     const double tb = p_.GetVideoTimeBaseSec(), fd = p_.GetFrameDuration(), dur = std::min(p_.GetDuration(), 60.0);
     auto begin = [&] { phase++; st = 0; nstep = 0; stepMax = 0; lastTarget = -1; settling = false; reqs.clear(); gaps.clear(); ages.clear(); calls.clear(); t0 = now; lastReq = 0; lastShown = now; lastCall = now; nrand = 0; pos = dur * 0.1; dir = 1;
         if (phase >= N) { SDL_Event e{}; e.type = SDL_EVENT_QUIT; SDL_PushEvent(&e); } else if (phase < 2) p_.SetScrubbing(true); };
-    static bool paused = false; static bool started = false; if (!started) { if (!paused && now - born > 1000) { p_.SetMuted(true); p_.Pause(); paused = true; } if (now - born > 2500) { started = true; begin(); } return f; }
+    static bool paused = false; static bool started = false; if (!started) { if (!paused && now - born > 1000) { p_.SetMuted(true); p_.Pause(); paused = true; } if (now - born > 2500) { started = true; phase = std::atoi(CommandLine::Get().GetValue("-benchfrom", "0").c_str()) - 1; begin(); } return f; }
     if (phase >= 5) {
         const bool play = phase >= 7;
         const double speed = play ? double(1 << (phase - 7)) : 1.0;

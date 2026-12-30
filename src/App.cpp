@@ -603,7 +603,8 @@ bool App::Init() {
     m_running = true;
 
     // Silent update check on a worker thread.
-    m_updateChecker.Start();
+    if (!CommandLine::Get().HasFlag("-benchmark"))
+        m_updateChecker.Start();
 
     // Open file passed on the command line (e.g. via file association on Windows)
     std::string fileArg = CommandLine::Get().GetFileArg();
