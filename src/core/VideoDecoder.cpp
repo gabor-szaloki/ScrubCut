@@ -220,6 +220,7 @@ int VideoDecoder::FallBackToSoftware() {
         avcodec_free_context(&m_codecCtx);
         return AVERROR(EINVAL);
     }
+    LOG_INFO("Video decoder reopened: %s (software)", m_codecCtx->codec->name);
     if (draining) {
         avcodec_send_packet(m_codecCtx, nullptr);
         receiveAll();
@@ -383,8 +384,17 @@ void VideoDecoder::Flush() {
     ClearPending();
     if (m_hardware && DownloadFailed())
         FallBackToSoftware();
-    else if (m_codecCtx)
+    else if (m_codecCtx) {
         avcodec_flush_buffers(m_codecCtx);
+        // FFmpeg's HEVC decoder keeps the frames it had ready for output, and
+        // a seek backwards would take one of those for its target.
+        if (m_hardware) {
+            if (AVFrame* stale = av_frame_alloc()) {
+                while (avcodec_receive_frame(m_codecCtx, stale) >= 0) av_frame_unref(stale);
+                av_frame_free(&stale);
+            }
+        }
+    }
     // Leftover hardware frames can still have failed after a fallback.
     m_downloadFailed.store(false, std::memory_order_relaxed);
 }
