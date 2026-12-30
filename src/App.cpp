@@ -1,6 +1,7 @@
 #include "App.h"
 #include "util/Log.h"
 #include "util/Profiler.h"
+#include "ScrubBench.h"
 #include "core/HWDecode.h"
 #include "util/CommandLine.h"
 #include "util/AppPaths.h"
@@ -693,6 +694,8 @@ void App::RenderFrame(bool duringLiveResize) {
     auto fetchFrame = [&]() {
         PROFILE_SCOPE_N("FetchFrame");
         const VideoFrame* frame = m_player.TryGetVideoFrame();
+        static const bool benchmark = CommandLine::Get().HasFlag("-benchmark");
+        if (benchmark) frame = ScrubBench::Tick(m_player, frame);
         if (!frame) return;
         VideoColorMode mode = m_player.GetVideoColorMode();
         const bool modeChanged = (mode != m_videoColorMode);

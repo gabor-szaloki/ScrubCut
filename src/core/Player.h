@@ -73,6 +73,7 @@ public:
     double GetDuration() const { return m_demuxer.GetDuration(); }
     double GetFrameRate() const { return m_demuxer.GetVideoFrameRate(); }
     double GetFrameDuration() const;
+    double GetVideoTimeBaseSec() const { return av_q2d(m_demuxer.GetVideoTimeBase()); }
     int GetVideoWidth() const { return m_videoDecoder.GetWidth(); }
     int GetVideoHeight() const { return m_videoDecoder.GetHeight(); }
     // Color mode of the displayed frame (SDR / HDR PQ / HDR HLG), or the
