@@ -166,8 +166,9 @@ private:
     void SetVideoColor(const VideoColorTags& tags);
 
     // Wrap a decoded frame for display: a reference to its YUV planes when the
-    // GPU can convert them, else CPU-converted RGB in a pooled buffer.
-    VideoFramePtr PrepareFrame(FrameConverter& conv, AVFrame* frame);
+    // GPU can convert them, else CPU-converted RGB in a pooled buffer. Copies
+    // hardware frames to system memory first, replacing `frame`.
+    VideoFramePtr PrepareFrame(VideoDecoder& decoder, FrameConverter& conv, AVFrame* frame);
     bool m_yuvOutput = true;  // set only while no file is open
 
     // Recycling pool for CPU-converted frame buffers (full-res 4 B/px, so worth

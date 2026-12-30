@@ -51,6 +51,7 @@ public:
     AVRational GetVideoTimeBase() const;
     AVRational GetAudioTimeBase() const;
     double GetVideoFrameRate() const; // fps
+    int64_t GetVideoBitRate() const;  // the whole file's if the stream has none, 0 = unknown
 
 private:
     // Timestamp to seek to so that reading starts at a keyframe not shown after

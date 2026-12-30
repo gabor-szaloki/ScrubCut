@@ -1,6 +1,7 @@
 #include "App.h"
 #include "util/Log.h"
 #include "util/Profiler.h"
+#include "core/HWDecode.h"
 #include "util/CommandLine.h"
 #include "util/AppPaths.h"
 #include "util/GPUDevice.h"
@@ -561,6 +562,9 @@ bool App::Init() {
     }
     LOG_INFO("GPU driver: %s", SDL_GetGPUDeviceDriver(m_gpuDevice));
 
+    // After the device above, which makes this one quick to create.
+    HWDecode::WarmUp();
+
     // Claiming defaults to SDR composition + VSYNC present mode. HDR output
     // is content-gated, so this stays SDR until an HDR video opens — the call
     // here just initializes the SDR-white/headroom state.
@@ -808,6 +812,7 @@ void App::Shutdown() {
 
     // Join or abandon the update-check worker; must precede Profiler::Shutdown().
     m_updateChecker.Stop();
+    HWDecode::Shutdown();  // the player closed its decoders above
     m_recents.Stop();  // flushes queued saves; also must precede Profiler::Shutdown()
 
     // Stop any in-flight export (joins its thread) before tearing down the GPU

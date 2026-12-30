@@ -2,8 +2,13 @@
 
 #include "util/FFmpegUtils.h"
 
+#include <atomic>
+#include <deque>
 #include <functional>
 
+// Decodes in software, or in hardware when asked to. Hardware frames stay on the
+// GPU until Download(). If hardware can't decode the stream, or fails later on,
+// the decoder carries on in software from the same frame.
 class VideoDecoder {
 public:
     VideoDecoder() = default;
@@ -14,7 +19,8 @@ public:
 
     // `quiet` suppresses the success log line — used by secondary decoders
     // (frame cache, export) whose codec/dimensions the main open already logged.
-    bool Open(AVCodecParameters* codecParams, bool quiet = false);
+    // `hardware`: try hardware decoding (see HWDecode::ShouldUse).
+    bool Open(const AVCodecParameters* codecParams, bool quiet = false, bool hardware = false);
     void Close();
 
     // Send a packet to the decoder. Pass nullptr to flush.
@@ -23,6 +29,17 @@ public:
     // Receive a decoded frame. Returns 0 on success, AVERROR(EAGAIN) if needs more input,
     // AVERROR_EOF if flushed.
     int ReceiveFrame(AVFrame* frame);
+
+    // Copy a hardware frame to system memory, in place. No-op for software
+    // frames. The copy costs a millisecond or more, so only do it for frames
+    // whose pixels are needed. May run on another thread than decoding, but only
+    // one at a time. On failure the decoder switches to software and returns
+    // this frame again.
+    bool Download(AVFrame* frame);
+
+    // Whether a Download failed and the switch to software is still to come
+    // (with the next packet, frame or flush).
+    bool DownloadFailed() const { return m_downloadFailed.load(std::memory_order_acquire); }
 
     // Flush decoder state (call after seeking).
     void Flush();
@@ -57,8 +74,19 @@ public:
     // Display dimensions: coded size minus any container-level cropping.
     int GetWidth() const;
     int GetHeight() const;
-    AVPixelFormat GetPixelFormat() const;
 private:
+    bool OpenCodec(bool hardware);
+    static AVPixelFormat ChooseFormat(AVCodecContext* ctx, const AVPixelFormat* formats);
+    // Whether hardware decoding failed, as opposed to the stream being damaged.
+    bool IsHardwareFailure(int ret) const;
+    // Replace the hardware decoder with a software one in the same state.
+    int FallBackToSoftware();
+    void RememberPacket(const AVPacket* pkt);
+    void ClearReplay();
+    void ClearPending();
+    int SendToCodec(const AVPacket* pkt);
+    int ReceiveFromCodec(AVFrame* frame);
+
     // Post-process a decoded frame before handing it out.
     void FinishFrame(AVFrame* frame);
     // Apply container-level (e.g. Matroska PixelCrop*) cropping to a decoded
@@ -67,6 +95,26 @@ private:
     void ApplyContainerCrop(AVFrame* frame);
 
     AVCodecContext* m_codecCtx = nullptr;
+    AVCodecParameters* m_params = nullptr;
+
+    bool m_hardware = false;
+    bool m_formatRejected = false;  // the GPU can't decode this stream
+    std::atomic<bool> m_downloadFailed{false};
+    std::atomic<int64_t> m_failedPts{AV_NOPTS_VALUE};  // first frame that failed to download
+    AVBufferPool* m_downloadPool = nullptr;  // used by Download only
+    size_t m_downloadPoolSize = 0;
+
+    // Frames taken out of the codec that are still to be returned.
+    std::deque<AVFrame*> m_pending;
+
+    // For FallBackToSoftware: packets sent to hardware since the last keyframe.
+    static constexpr int64_t kMaxReplayBytes = 128 * 1024 * 1024;
+    std::deque<AVPacket*> m_replay;
+    int64_t m_replayBytes = 0;
+    bool m_replayOverflow = false;  // GOP too big to keep
+    bool m_draining = false;        // end of stream was signaled
+    bool m_skipToKeyframe = false;  // fell back without a complete GOP
+
     // Last frame handed out, and its distance from the one before (see FinishFrame).
     int64_t m_lastPts = AV_NOPTS_VALUE;
     int64_t m_lastStep = 0;
