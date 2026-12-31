@@ -41,7 +41,7 @@ public:
 
     void SeekTo(double seconds, bool resumeAfter = false);
     void SeekRelative(double deltaSec);
-    void StepFrame(int direction); // +1 forward, -1 backward
+    void StepFrame(int direction); // +1 forward, -1 backward; only pauses while playing
 
     // Called from the main thread each render frame. Returns the newly due
     // frame, or nullptr if the displayed one stays. Valid until the next call

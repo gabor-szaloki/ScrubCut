@@ -736,9 +736,13 @@ void Player::StepFrame(int direction) {
     WaitForSeek();
     m_pendingSeekTarget.store(-1.0, std::memory_order_relaxed);
 
-    bool wasPlaying = m_playing.load(std::memory_order_relaxed);
-    if (wasPlaying) Pause(/*populateCache=*/false);  // stepping manages the cache itself
-    // Pipeline is now parked (Pause does that, or it was already parked).
+    // While playing, the first step only pauses. That gives the cache time to
+    // fill, where stepping right away would block on a synchronous decode.
+    if (m_playing.load(std::memory_order_relaxed)) {
+        Pause();
+        return;
+    }
+    // Pipeline is parked.
 
     if (direction > 0) {
         AVRational tb = m_demuxer.GetVideoTimeBase();

@@ -1235,6 +1235,10 @@ void App::SeekToWithFlash(double seconds, const std::string& label) {
     FlashTime(label);
 }
 void App::StepFrameWithFlash(int direction) {
+    if (m_player.IsPlaying()) {  // the first step only pauses
+        TogglePlayPauseWithFlash();
+        return;
+    }
     m_player.StepFrame(direction);
     FlashTime(direction < 0 ? "-1f" : "+1f");
 }
