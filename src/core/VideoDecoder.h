@@ -23,8 +23,9 @@ public:
     bool Open(const AVCodecParameters* codecParams, bool quiet = false, bool hardware = false);
     void Close();
 
-    // Send a packet to the decoder. Pass nullptr to flush.
-    int SendPacket(AVPacket* pkt);
+    // Send a packet to the decoder. Pass nullptr to flush. `frameUnneeded`: only
+    // decode it if other frames refer to it, and don't count on getting its frame.
+    int SendPacket(AVPacket* pkt, bool frameUnneeded = false);
 
     // Receive a decoded frame. Returns 0 on success, AVERROR(EAGAIN) if needs more input,
     // AVERROR_EOF if flushed.

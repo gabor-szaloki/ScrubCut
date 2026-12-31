@@ -201,7 +201,8 @@ private:
     // Flushes decoder. Pipeline must be parked. clearCache=false keeps the
     // step cache — for the resync paths, which re-seek to the frame already
     // displayed (inside the window), not to a new position.
-    bool SyncSeekAndDecode(double targetSec, bool clearCache = true);
+    // `skipUnneeded`: don't decode frames before the target that no other refers to.
+    bool SyncSeekAndDecode(double targetSec, bool clearCache = true, bool skipUnneeded = true);
 
     // Like SyncSeekAndDecode, but lands on the frame with the largest pts that
     // is STRICTLY LESS than maxPts. Used for backward frame stepping — avoids

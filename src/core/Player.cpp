@@ -1094,7 +1094,7 @@ void Player::SetAudioTrack(int streamIndex) {
 
 // --- Synchronous decode (used when paused) ---
 
-bool Player::SyncSeekAndDecode(double targetSec, bool clearCache) {
+bool Player::SyncSeekAndDecode(double targetSec, bool clearCache, bool skipUnneeded) {
     PROFILE_SCOPE();
 
     // Flush decoder state — we're seeking to a new position
@@ -1138,6 +1138,8 @@ bool Player::SyncSeekAndDecode(double targetSec, bool clearCache) {
     AVFrame* bestFrame = nullptr;
     int maxPackets = 5000;
     bool eofHit = false;
+    int64_t lastUnneededPts = AV_NOPTS_VALUE;
+    bool missingPts = false;
 
     while (maxPackets-- > 0) {
         int ret = m_demuxer.ReadPacket(pkt);
@@ -1178,7 +1180,16 @@ bool Player::SyncSeekAndDecode(double targetSec, bool clearCache) {
             continue;
         }
 
-        ret = m_videoDecoder.SendPacket(pkt);
+        // Missing timestamps (program streams) are guessed from the frames before,
+        // so there every frame is needed.
+        if (pkt->pts == AV_NOPTS_VALUE && skipUnneeded) {
+            missingPts = lastUnneededPts != AV_NOPTS_VALUE;
+            if (missingPts) break;
+            skipUnneeded = false;
+        }
+        const bool unneeded = skipUnneeded && pkt->pts < targetPts;
+        if (unneeded) lastUnneededPts = std::max(lastUnneededPts, pkt->pts);
+        ret = m_videoDecoder.SendPacket(pkt, unneeded);
         av_packet_unref(pkt);
         if (ret < 0) continue;
 
@@ -1213,6 +1224,16 @@ bool Player::SyncSeekAndDecode(double targetSec, bool clearCache) {
             // and end up at the very last frame regardless of target.
             return bestFrame->pts < targetPts;
         });
+    }
+
+    // Start over if frames got skipped that turn out to be needed: see above, or the
+    // target is past the last frame and that was one of them.
+    if (missingPts || (lastUnneededPts != AV_NOPTS_VALUE &&
+                       (!bestFrame || bestFrame->pts < lastUnneededPts))) {
+        av_packet_free(&pkt);
+        av_frame_free(&frame);
+        av_frame_free(&bestFrame);
+        return SyncSeekAndDecode(targetSec, clearCache, /*skipUnneeded=*/false);
     }
 
 done:

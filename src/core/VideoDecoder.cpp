@@ -341,9 +341,10 @@ int VideoDecoder::ReceiveFromCodec(AVFrame* frame) {
     return 0;
 }
 
-int VideoDecoder::SendPacket(AVPacket* pkt) {
+int VideoDecoder::SendPacket(AVPacket* pkt, bool frameUnneeded) {
     PROFILE_SCOPE();
     if (!m_codecCtx) return AVERROR(EINVAL);
+    m_codecCtx->skip_frame = frameUnneeded ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
     if (m_hardware) {
         if (pkt) RememberPacket(pkt);
         else     m_draining = true;
