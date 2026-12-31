@@ -15,6 +15,7 @@
 #include <windows.h>
 #endif
 #ifdef __APPLE__
+#include <CoreVideo/CoreVideo.h>
 #include <VideoToolbox/VideoToolbox.h>
 #endif
 
@@ -170,14 +171,14 @@ AVBufferRef* RefDevice() {
 
 void SetRenderDevice(SDL_GPUDevice* device) {
     void* native = nullptr;
-#ifdef _WIN32
-    // From our SDL patch, see vcpkg-overlays/sdl3. Not set by other drivers.
-    if (device && !CommandLine::Get().HasFlag("-copyframes"))
-        native = SDL_GetPointerProperty(SDL_GetGPUDeviceProperties(device),
-                                        "SDL.gpu.device.d3d12.device", nullptr);
+#ifdef __APPLE__
+    constexpr const char* kDeviceProperty = "SDL.gpu.device.metal.device";
 #else
-    (void)device;
+    constexpr const char* kDeviceProperty = "SDL.gpu.device.d3d12.device";
 #endif
+    // From our SDL patches, see vcpkg-overlays/sdl3. Not set by other drivers.
+    if (device && !CommandLine::Get().HasFlag("-copyframes"))
+        native = SDL_GetPointerProperty(SDL_GetGPUDeviceProperties(device), kDeviceProperty, nullptr);
     s_renderDevice.store(native, std::memory_order_relaxed);
 }
 
@@ -199,6 +200,24 @@ bool CanDrawDirectly(const AVFrame* frame) {
     return desc.DepthOrArraySize == 1 && desc.Width >= static_cast<UINT64>(frame->width) &&
            desc.Height >= static_cast<UINT>(frame->height) &&
            !(frame->crop_left | frame->crop_right | frame->crop_top | frame->crop_bottom);
+#elif defined(__APPLE__)
+    // Any GPU can sample the surfaces, as they're shared between devices.
+    auto* pixels = reinterpret_cast<CVPixelBufferRef>(frame->data[3]);
+    if (!pixels || !CVPixelBufferGetIOSurface(pixels) || CVPixelBufferGetPlaneCount(pixels) != 2)
+        return false;
+    switch (CVPixelBufferGetPixelFormatType(pixels)) {
+        case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:
+        case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
+        case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange:
+        case kCVPixelFormatType_420YpCbCr10BiPlanarFullRange: break;
+        default: return false;
+    }
+    // The picture must start at the surface's first pixel.
+    size_t left = 0, top = 0;
+    CVPixelBufferGetExtendedPixels(pixels, &left, nullptr, &top, nullptr);
+    return !(left | top) && CVPixelBufferGetWidth(pixels) >= static_cast<size_t>(frame->width) &&
+           CVPixelBufferGetHeight(pixels) >= static_cast<size_t>(frame->height) &&
+           !(frame->crop_left | frame->crop_right | frame->crop_top | frame->crop_bottom);
 #else
     return false;
 #endif
@@ -215,7 +234,7 @@ bool WaitDecoded(const AVFrame* frame) {
     return sync.fence->GetCompletedValue() != UINT64_MAX;  // device lost
 #else
     (void)frame;
-    return true;
+    return true;  // VideoToolbox only hands out finished frames
 #endif
 }
 

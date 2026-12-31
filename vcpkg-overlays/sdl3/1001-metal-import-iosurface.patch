@@ -1,0 +1,79 @@
+diff --git a/src/gpu/metal/SDL_gpu_metal.m b/src/gpu/metal/SDL_gpu_metal.m
+--- a/src/gpu/metal/SDL_gpu_metal.m
++++ b/src/gpu/metal/SDL_gpu_metal.m
+@@ -23,6 +23,7 @@
+ 
+ #ifdef SDL_GPU_METAL
+ 
++#include <IOSurface/IOSurfaceObjC.h> // ScrubCut
+ #include <Metal/Metal.h>
+ #include <QuartzCore/CoreAnimation.h>
+ 
+@@ -429,6 +430,7 @@
+ {
+     id<MTLTexture> handle;
+     SDL_AtomicInt referenceCount;
++    bool ownsSurfaceUse; // ScrubCut: made from an IOSurface, whose use count we raised
+ } MetalTexture;
+ 
+ typedef struct MetalTextureContainer
+@@ -913,6 +915,10 @@
+     MetalTextureContainer *container)
+ {
+     for (Uint32 i = 0; i < container->textureCount; i += 1) {
++        // ScrubCut: whoever made the surface may reuse it now
++        if (container->textures[i]->ownsSurfaceUse) {
++            [(__bridge IOSurface *)container->textures[i]->handle.iosurface decrementUseCount];
++        }
+         container->textures[i]->handle = nil;
+         SDL_free(container->textures[i]);
+     }
+@@ -1471,7 +1477,27 @@
+         textureDescriptor.usage |= MTLTextureUsageShaderWrite;
+     }
+ 
+-    texture = [renderer->device newTextureWithDescriptor:textureDescriptor];
++    // ScrubCut: use one plane of an existing IOSurface instead of creating a texture.
++    // Its use count tells the owner, such as a video decoder's pool, not to reuse it yet.
++    IOSurfaceRef surface = (IOSurfaceRef)SDL_GetPointerProperty(createinfo->props, "SDL.gpu.texture.create.metal.iosurface", NULL);
++    if (surface) {
++        textureDescriptor.storageMode = MTLStorageModeShared;
++#ifdef SDL_PLATFORM_MACOS
++        // Other GPUs than Apple's only take surfaces as managed textures
++        bool isAppleGPU = false;
++        if (@available(macOS 10.15, *)) {
++            isAppleGPU = [renderer->device supportsFamily:MTLGPUFamilyApple1];
++        }
++        if (!isAppleGPU) {
++            textureDescriptor.storageMode = MTLStorageModeManaged;
++        }
++#endif
++        texture = [renderer->device newTextureWithDescriptor:textureDescriptor
++                                                   iosurface:surface
++                                                       plane:(NSUInteger)SDL_GetNumberProperty(createinfo->props, "SDL.gpu.texture.create.metal.plane", 0)];
++    } else {
++        texture = [renderer->device newTextureWithDescriptor:textureDescriptor];
++    }
+     if (texture == NULL) {
+         SDL_LogError(SDL_LOG_CATEGORY_GPU, "Failed to create MTLTexture!");
+         return NULL;
+@@ -1479,6 +1505,10 @@
+ 
+     metalTexture = (MetalTexture *)SDL_calloc(1, sizeof(MetalTexture));
+     metalTexture->handle = texture;
++    if (surface) { // ScrubCut
++        [(__bridge IOSurface *)surface incrementUseCount];
++        metalTexture->ownsSurfaceUse = true;
++    }
+     SDL_SetAtomicInt(&metalTexture->referenceCount, 0);
+ 
+     if (renderer->debugMode && SDL_HasProperty(createinfo->props, SDL_PROP_GPU_TEXTURE_CREATE_NAME_STRING)) {
+@@ -4579,6 +4609,8 @@
+         renderer->queue = [device newCommandQueue];
+ 
+         renderer->props = SDL_CreateProperties();
++        // ScrubCut: tells that textures can be made from an IOSurface
++        SDL_SetPointerProperty(renderer->props, "SDL.gpu.device.metal.device", (__bridge void *)device);
+         if (verboseLogs) {
+             SDL_LogInfo(SDL_LOG_CATEGORY_GPU, "SDL_GPU Driver: Metal");
+         }

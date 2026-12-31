@@ -14,6 +14,9 @@ extern "C" {
 #include <libavutil/hwcontext_d3d12va.h>
 }
 #endif
+#ifdef __APPLE__
+#include <CoreVideo/CoreVideo.h>
+#endif
 
 // D3D12 needs 256-byte row pitch and 512-byte offsets; SDL copies misaligned
 // uploads through a temporary buffer, so lay the staging data out that way.
@@ -72,13 +75,25 @@ bool VideoTexture::EnsurePlane(SDL_GPUDevice* device, Plane& plane, SDL_GPUTextu
 }
 
 bool VideoTexture::Import(SDL_GPUDevice* device, const VideoFrame& frame) {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
     PROFILE_SCOPE();
-    auto* d3d = reinterpret_cast<AVD3D12VAFrame*>(frame.yuvFrame->data[0]);
-    const bool wide = (frame.yuv.bytesPerSample == 2);
-    const D3D12_RESOURCE_DESC desc = d3d->texture->GetDesc();
+    // The property names come from our SDL patches, see vcpkg-overlays/sdl3.
+#ifdef _WIN32
+    constexpr const char* kTextureProperty = "SDL.gpu.texture.create.d3d12.texture";
+    constexpr const char* kPlaneProperty = "SDL.gpu.texture.create.d3d12.plane";
+    ID3D12Resource* native = reinterpret_cast<AVD3D12VAFrame*>(frame.yuvFrame->data[0])->texture;
+    const D3D12_RESOURCE_DESC desc = native->GetDesc();
     const int texW = static_cast<int>(desc.Width);
     const int texH = static_cast<int>(desc.Height);
+#else
+    constexpr const char* kTextureProperty = "SDL.gpu.texture.create.metal.iosurface";
+    constexpr const char* kPlaneProperty = "SDL.gpu.texture.create.metal.plane";
+    auto* pixels = reinterpret_cast<CVPixelBufferRef>(frame.yuvFrame->data[3]);
+    IOSurfaceRef native = CVPixelBufferGetIOSurface(pixels);
+    const int texW = static_cast<int>(CVPixelBufferGetWidth(pixels));
+    const int texH = static_cast<int>(CVPixelBufferGetHeight(pixels));
+#endif
+    const bool wide = (frame.yuv.bytesPerSample == 2);
     SDL_GPUTexture* textures[2] = {};
     for (int i = 0; i < 2; i++) {
         SDL_GPUTextureCreateInfo texInfo = {};
@@ -96,10 +111,9 @@ bool VideoTexture::Import(SDL_GPUDevice* device, const VideoFrame& frame) {
             texInfo.width = static_cast<Uint32>(AV_CEIL_RSHIFT(texW, frame.yuv.log2ChromaW));
             texInfo.height = static_cast<Uint32>(AV_CEIL_RSHIFT(texH, frame.yuv.log2ChromaH));
         }
-        // These come from our SDL patch, see vcpkg-overlays/sdl3.
         texInfo.props = SDL_CreateProperties();
-        SDL_SetPointerProperty(texInfo.props, "SDL.gpu.texture.create.d3d12.texture", d3d->texture);
-        SDL_SetNumberProperty(texInfo.props, "SDL.gpu.texture.create.d3d12.plane", i);
+        SDL_SetPointerProperty(texInfo.props, kTextureProperty, native);
+        SDL_SetNumberProperty(texInfo.props, kPlaneProperty, i);
         textures[i] = SDL_CreateGPUTexture(device, &texInfo);
         SDL_DestroyProperties(texInfo.props);
     }

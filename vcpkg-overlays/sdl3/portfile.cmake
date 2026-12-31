@@ -7,6 +7,7 @@ vcpkg_from_github(
     PATCHES
         fix-freebsd.patch
         1000-d3d12-import-textures.patch
+        1001-metal-import-iosurface.patch
 )
 
 string(COMPARE EQUAL "${VCPKG_LIBRARY_LINKAGE}" "static" SDL_STATIC)

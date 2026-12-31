@@ -240,7 +240,7 @@ if(APPLE)
     target_link_options(ScrubCut PRIVATE LINKER:-no_warn_duplicate_libraries)
     target_compile_options(ScrubCut PRIVATE $<$<COMPILE_LANGUAGE:OBJC,OBJCXX>:-fobjc-arc>)
     target_link_libraries(ScrubCut PRIVATE "-framework CoreFoundation" "-framework Foundation" "-framework AppKit" "-framework MediaPlayer"
-        "-framework VideoToolbox" "-framework CoreMedia")
+        "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo")
 endif()
 
 # Subtitle fonts (Roboto + pan-CJK DroidSansFallback, both Apache-2.0) are
