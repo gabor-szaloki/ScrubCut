@@ -141,13 +141,13 @@ const char* WhyNot(const AVCodecParameters* par) {
     if (!HasDecoder(par->codec_id))
         return "The GPU can't decode this codec.";
 #ifdef __APPLE__
-    // Apple's decoder takes about the same time whatever the bitrate, and FFmpeg
-    // makes it convert every 8-bit picture (to be OpenGL compatible), so seeks
-    // are only faster than in software for the formats that are heavy there.
-    // VP9 varies: software is slow on files without tiles and frame-parallel
-    // mode, which the stream parameters don't tell.
+    // Apple's decoder takes about the same time whatever the codec and bitrate, so
+    // it's only faster for the formats that are heavy in software. H.264 isn't.
+    // VP9 varies: software is fast on files with tiles and frame-parallel mode,
+    // which the stream parameters don't tell. FFmpeg turns both on by default.
     if (GetMode() == Mode::Auto &&
-        (par->format != AV_PIX_FMT_YUV420P10 || par->codec_id == AV_CODEC_ID_H264))
+        (par->codec_id == AV_CODEC_ID_H264 ||
+         (par->codec_id == AV_CODEC_ID_VP9 && par->format != AV_PIX_FMT_YUV420P10)))
         return "Auto uses software decoding for this format, as that's usually faster.";
 #endif
     return nullptr;
