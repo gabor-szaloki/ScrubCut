@@ -52,6 +52,10 @@ public:
     // (default), or always as RGB converted on the CPU. Call before Open().
     void SetYUVOutput(bool enabled) { m_yuvOutput = enabled; }
 
+    // Apply a changed HWDecode mode to the open file. The seek thread reopens the
+    // decoders and returns to the current position.
+    void UpdateHardwareDecoding();
+
     // Called from the main thread each frame. Handles post-seek resume.
     void PollSeekComplete();
 
@@ -86,6 +90,10 @@ public:
     // "BT.2020 PQ (HDR)" or "BT.709 (SDR)". Empty when no media is open.
     const std::string& GetColorSpaceLabel() const { return m_videoColorSpaceLabel; }
     const char* GetVideoCodecName() const;
+    // Whether the displayed frame was decoded in hardware, and a sentence for the
+    // user on why (not). False and nullptr before the first frame.
+    bool IsHardwareDecoded() const;
+    const char* GetDecodeReason() const;
     int64_t GetBitRate() const;
     int64_t GetFileSize() const;
 
@@ -247,6 +255,10 @@ private:
     std::atomic<bool> m_seekDone{false};   // seek completed, main thread should check
     std::atomic<bool> m_seekShouldResume{false}; // main thread should call Play()
     std::atomic<bool> m_stopSeekThread{false};
+    bool m_useHardware = false;            // what the decoders were asked for (main thread only)
+    std::atomic<bool> m_reopenHardware{false};  // same, for ReopenVideoDecoders
+    std::atomic<bool> m_reopenDecoders{false};  // the next seek reopens them first
+    void ReopenVideoDecoders();            // seek thread, pipeline parked
     std::atomic<bool> m_scrubbing{false};    // true during timeline drag (keyframe-only mode)
     bool m_seekThreadRunning = false;
 

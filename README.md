@@ -32,6 +32,7 @@ ScrubCut can serve as your basic go-to video player app — you can find most ba
 - **Audio tracks** -- switch between multiple embedded audio tracks
 - **Subtitles** -- show embedded subtitle tracks, or load an external subtitle file (SRT, ASS/SSA, WebVTT, SUB, SUP, VobSub IDX) via the menu or drag-and-drop; adjustable size and timing offset
 - **HDR support** -- HDR videos (PQ/HLG) play tone-mapped on SDR displays with a selectable operator, and at native brightness on HDR displays
+- **Hardware decoding** -- H.264, HEVC, VP9 and AV1 decode on the GPU where that's faster; can be forced on or off in the Media menu
 - **Input formats** -- MP4, MKV, MOV, AVI, WebM, WMV, FLV, MPG/MPEG, 3GP, TS, M4V, and animated GIF
 
 ## Setup
@@ -155,7 +156,7 @@ Shortcuts are grouped the same way as the in-app help panel (press **?**).
 | `-profile-wait`  | Like `-profile`, but block at launch until a Tracy viewer connects so the startup flow is fully captured. |
 | `-log`           | Allocate a console for stdout/stderr (Windows only)             |
 | `-cpuconvert`    | Convert video colors on the CPU instead of the GPU, to rule out GPU issues when colors look wrong. |
-| `-hwdecode` / `-swdecode` | Force video decoding on the GPU or the CPU (default: chosen per file). |
+| `-hwdecode` / `-swdecode` | Force video decoding on the GPU or the CPU, overriding **Media > Hardware Decoding**. |
 | `-gpudebug` / `-nogpudebug` | Force GPU API validation on or off (default: on in debug builds, off in release). |
 | `-resetlayout`   | Reset the docked panel layout to defaults                       |
 | `-export-segment <startSec> <endSec> <input> [outputBase] [-gif] [-speed <x>]` | Headless export of a single segment; no UI. Times are in seconds on the app's timeline. Defaults `outputBase` to the input's directory and stem. Output is `<outputBase>_001.<input_ext>` (or `.gif`). |

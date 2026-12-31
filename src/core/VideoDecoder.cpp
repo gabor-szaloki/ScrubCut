@@ -10,6 +10,9 @@ extern "C" {
 #include <libavutil/intreadwrite.h>
 }
 
+static constexpr const char* kCropReason =
+    "This video is cropped in a way that hardware decoding gets wrong.";
+
 VideoDecoder::~VideoDecoder() {
     Close();
 }
@@ -49,7 +52,12 @@ bool VideoDecoder::Open(const AVCodecParameters* codecParams, bool quiet, bool h
         }
     }
 
-    if (!(hardware && OpenCodec(true)) && !OpenCodec(false)) {
+    bool opened = hardware && OpenCodec(true);
+    if (!opened) {
+        if (hardware) SetFallbackReason("The GPU's video decoder couldn't be opened.");
+        opened = OpenCodec(false);
+    }
+    if (!opened) {
         Close();
         return false;
     }
@@ -64,6 +72,7 @@ bool VideoDecoder::OpenCodec(bool hardware) {
     PROFILE_SCOPE();
     avcodec_free_context(&m_codecCtx);
     m_hardware = false;
+    m_started = false;
     m_formatRejected = false;
     m_downloadFailed.store(false, std::memory_order_relaxed);
     m_failedPts.store(AV_NOPTS_VALUE, std::memory_order_relaxed);
@@ -124,6 +133,7 @@ void VideoDecoder::Close() {
     avcodec_free_context(&m_codecCtx);
     avcodec_parameters_free(&m_params);
     m_hardware = false;
+    m_fallbackReason.store(nullptr, std::memory_order_relaxed);
     m_downloadFailed.store(false, std::memory_order_relaxed);
     // Frames still in use keep their buffers.
     av_buffer_pool_uninit(&m_downloadPool);
@@ -138,11 +148,12 @@ AVPixelFormat VideoDecoder::ChooseFormat(AVCodecContext* ctx, const AVPixelForma
     // Not offered, offered and failed, or known to go wrong. The codec could go
     // on in software, but single-threaded (and AV1 not at all), so stop it and
     // open a proper one.
+    self->SetFallbackReason("The GPU can't decode this video's format.");
     self->m_formatRejected = true;
     return AV_PIX_FMT_NONE;
 }
 
-bool VideoDecoder::LosesCropOffset(const AVCodecContext* ctx) const {
+bool VideoDecoder::LosesCropOffset(const AVCodecContext* ctx) {
 #ifdef __APPLE__
     if (m_replay.empty() || (ctx->width == ctx->coded_width && ctx->height == ctx->coded_height))
         return false;
@@ -163,12 +174,41 @@ bool VideoDecoder::LosesCropOffset(const AVCodecContext* ctx) const {
             avcodec_send_packet(sw, nullptr) >= 0 && avcodec_receive_frame(sw, frame) >= 0)
             offset = frame->crop_left || frame->crop_top;
     }
+    if (offset) SetFallbackReason(kCropReason);
     av_frame_free(&frame);
     avcodec_free_context(&sw);
     return offset;
 #else
     (void)ctx;
     return false;  // D3D12 frames do tell, see ReceiveFromCodec
+#endif
+}
+
+bool VideoDecoder::BreaksReferences(const AVPacket* pkt) const {
+#ifdef _WIN32
+    if (m_params->codec_id != AV_CODEC_ID_H264) return false;
+    // Look for an IDR slice. NAL units follow either their length (MP4, MKV) or a
+    // start code (TS), as the extradata tells.
+    constexpr int kNalIDR = 5;
+    const uint8_t* p = pkt->data;
+    const uint8_t* end = p + pkt->size;
+    if (m_params->extradata_size > 4 && m_params->extradata[0] == 1) {
+        const int lengthSize = (m_params->extradata[4] & 3) + 1;
+        while (end - p > lengthSize) {
+            size_t length = 0;
+            for (int i = 0; i < lengthSize; i++) length = length << 8 | *p++;
+            if ((*p & 0x1f) == kNalIDR) return false;
+            if (length >= static_cast<size_t>(end - p)) break;
+            p += length;
+        }
+    } else {
+        for (; end - p > 3; p++)
+            if (p[0] == 0 && p[1] == 0 && p[2] == 1 && (p[3] & 0x1f) == kNalIDR) return false;
+    }
+    return true;
+#else
+    (void)pkt;
+    return false;
 #endif
 }
 
@@ -205,10 +245,16 @@ void VideoDecoder::ClearPending() {
     m_pending.clear();
 }
 
+void VideoDecoder::SetFallbackReason(const char* reason) {
+    const char* none = nullptr;
+    m_fallbackReason.compare_exchange_strong(none, reason, std::memory_order_acq_rel);
+}
+
 int VideoDecoder::FallBackToSoftware() {
     PROFILE_SCOPE();
-    LOG_WARN("Hardware decoding failed%s, switching to software",
-             m_formatRejected ? " (format not supported)" : "");
+    SetFallbackReason(DownloadFailed() ? "Copying a frame from the GPU failed."
+                                       : "The GPU failed to decode this video.");
+    LOG_WARN("Switching to software decoding: %s", FallbackReason());
 
     // Resume after the last frame handed out, or at the first one that couldn't
     // be downloaded.
@@ -283,8 +329,10 @@ int VideoDecoder::ReceiveFromCodec(AVFrame* frame) {
 #ifdef _WIN32
     // Things FFmpeg's D3D12 decoder gets wrong: it ignores film grain, and makes
     // surfaces too small for pictures that are cropped at the left or top.
-    if (m_hardware && (frame->crop_left || frame->crop_top ||
-                       av_frame_get_side_data(frame, AV_FRAME_DATA_FILM_GRAIN_PARAMS))) {
+    const bool cropped = frame->crop_left || frame->crop_top;
+    if (m_hardware && (cropped || av_frame_get_side_data(frame, AV_FRAME_DATA_FILM_GRAIN_PARAMS))) {
+        SetFallbackReason(cropped ? kCropReason
+                                  : "This video has film grain, which hardware decoding leaves out.");
         av_frame_unref(frame);
         return AVERROR_PATCHWELCOME;
     }
@@ -299,6 +347,13 @@ int VideoDecoder::SendPacket(AVPacket* pkt) {
     if (m_hardware) {
         if (pkt) RememberPacket(pkt);
         else     m_draining = true;
+        if (pkt && !m_started) {
+            m_started = true;
+            if (BreaksReferences(pkt)) {
+                SetFallbackReason("This video has open GOPs, which hardware decoding gets wrong.");
+                return FallBackToSoftware();
+            }
+        }
         int ret = DownloadFailed() ? 0 : SendToCodec(pkt);
         return IsHardwareFailure(ret) ? FallBackToSoftware() : ret;
     }
@@ -426,6 +481,7 @@ void VideoDecoder::ApplyContainerCrop(AVFrame* frame) {
 void VideoDecoder::Flush() {
     m_lastPts = AV_NOPTS_VALUE;
     m_lastStep = 0;
+    m_started = false;
     ClearReplay();
     ClearPending();
     if (m_hardware && DownloadFailed())

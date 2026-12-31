@@ -78,8 +78,9 @@ bool Player::Open(const std::string& path) {
     if (!m_demuxer.Open(path))
         return false;
 
-    const bool hardware = HWDecode::ShouldUse(m_demuxer.GetVideoCodecParams());
-    if (!m_videoDecoder.Open(m_demuxer.GetVideoCodecParams(), /*quiet=*/false, hardware))
+    m_useHardware = HWDecode::ShouldUse(m_demuxer.GetVideoCodecParams());
+    m_reopenDecoders = false;
+    if (!m_videoDecoder.Open(m_demuxer.GetVideoCodecParams(), /*quiet=*/false, m_useHardware))
         return false;
 
     // Go by the stream's color tags until the first frame lands with its own.
@@ -178,7 +179,7 @@ bool Player::Open(const std::string& path) {
     // Failure here is non-fatal — caching just falls back to no-op and
     // backward stepping does a full re-seek per step like before.
     if (!m_cacheDemuxer.Open(path, "frame cache") ||
-        !m_cacheDecoder.Open(m_cacheDemuxer.GetVideoCodecParams(), /*quiet=*/true, hardware)) {
+        !m_cacheDecoder.Open(m_cacheDemuxer.GetVideoCodecParams(), /*quiet=*/true, m_useHardware)) {
         m_cacheDecoder.Close();
         m_cacheDemuxer.Close();
     }
@@ -561,7 +562,7 @@ void Player::SeekThread() {
             double delta = target - currentSec;
             double frameDur = GetFrameDuration();
             // Just under a frame: a whole one back is the previous frame.
-            if (!wasPlayingOrResume && delta > -0.99 * frameDur && delta <= 0.0) {
+            if (!m_reopenDecoders && !wasPlayingOrResume && delta > -0.99 * frameDur && delta <= 0.0) {
                 goto seekDone;
             }
         }
@@ -575,6 +576,8 @@ void Player::SeekThread() {
             }
         }
 
+        if (m_reopenDecoders.exchange(false))
+            ReopenVideoDecoders();
         SyncSeekAndDecode(target);
         m_needsResync = false;
 
@@ -600,6 +603,28 @@ void Player::SeekThread() {
         m_seekShouldResume = shouldResume;
         m_seekDone = true;
         m_seekBusy = false;
+    }
+}
+
+void Player::UpdateHardwareDecoding() {
+    if (!m_hasMedia) return;
+    const bool hardware = HWDecode::ShouldUse(m_demuxer.GetVideoCodecParams());
+    if (hardware == m_useHardware) return;
+    m_useHardware = hardware;
+    m_reopenHardware = hardware;
+    m_reopenDecoders = true;
+    SeekTo(GetSeekTargetTime());  // resumes if it was playing
+}
+
+void Player::ReopenVideoDecoders() {
+    PROFILE_SCOPE();
+    const bool hardware = m_reopenHardware;
+    if (!m_videoDecoder.Open(m_demuxer.GetVideoCodecParams(), /*quiet=*/false, hardware))
+        LOG_ERROR("Failed to reopen the video decoder");
+    if (m_cacheDemuxer.GetVideoStreamIndex() >= 0 &&
+        !m_cacheDecoder.Open(m_cacheDemuxer.GetVideoCodecParams(), /*quiet=*/true, hardware)) {
+        m_cacheDecoder.Close();
+        m_cacheDemuxer.Close();
     }
 }
 
@@ -896,6 +921,7 @@ VideoFramePtr Player::AcquirePooledFrame() {
 
 VideoFramePtr Player::PrepareFrame(VideoDecoder& decoder, FrameConverter& conv, AVFrame* frame) {
     PROFILE_SCOPE();
+    const bool hardware = frame->hw_frames_ctx != nullptr;
     if (!decoder.Download(frame))
         return nullptr;
     VideoFramePtr cf;
@@ -918,6 +944,8 @@ VideoFramePtr Player::PrepareFrame(VideoDecoder& decoder, FrameConverter& conv, 
     else
         cf->peakNits = m_contentPeakNits.load(std::memory_order_relaxed);
     cf->pts = frame->pts;
+    cf->hardware = hardware;
+    cf->fallbackReason = hardware ? nullptr : decoder.FallbackReason();
     cf->keyframe = (frame->flags & AV_FRAME_FLAG_KEY) != 0;
     return cf;
 }
@@ -948,6 +976,26 @@ const char* Player::GetVideoCodecName() const {
     if (!params) return "unknown";
     const AVCodecDescriptor* desc = avcodec_descriptor_get(params->codec_id);
     return desc ? desc->name : "unknown";
+}
+
+bool Player::IsHardwareDecoded() const {
+    return m_displayedFrame && m_displayedFrame->hardware;
+}
+
+const char* Player::GetDecodeReason() const {
+    if (!m_displayedFrame) return nullptr;
+    const char* whyNot = HWDecode::WhyNot(m_demuxer.GetVideoCodecParams());
+    if (!m_displayedFrame->hardware) {
+        if (whyNot) return whyNot;
+        if (m_displayedFrame->fallbackReason) return m_displayedFrame->fallbackReason;
+    }
+    // The mode just changed, and this frame is still from before.
+    if (m_displayedFrame->hardware == (whyNot != nullptr)) return "Switching...";
+
+    if (HWDecode::IsModeForced()) return "Turned on by -hwdecode on the command line.";
+    return HWDecode::GetMode() == HWDecode::Mode::On
+        ? "On is selected, and the GPU can decode this video."
+        : "Auto uses hardware decoding for this format, as that's usually faster.";
 }
 
 int64_t Player::GetBitRate() const {

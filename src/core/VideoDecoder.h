@@ -41,6 +41,10 @@ public:
     // (with the next packet, frame or flush).
     bool DownloadFailed() const { return m_downloadFailed.load(std::memory_order_acquire); }
 
+    // Why it decodes in software although it was asked for hardware: a sentence for
+    // the user, or nullptr if it doesn't. May be called from any thread.
+    const char* FallbackReason() const { return m_fallbackReason.load(std::memory_order_acquire); }
+
     // Flush decoder state (call after seeking).
     void Flush();
 
@@ -79,11 +83,18 @@ private:
     static AVPixelFormat ChooseFormat(AVCodecContext* ctx, const AVPixelFormat* formats);
     // Whether FFmpeg's VideoToolbox decoder would show the picture shifted,
     // because it ignores how much is cropped off at the left and top.
-    bool LosesCropOffset(const AVCodecContext* ctx) const;
+    bool LosesCropOffset(const AVCodecContext* ctx);
+    // Whether FFmpeg's D3D12 decoder would get the pictures from here on wrong.
+    // An H.264 keyframe that isn't an IDR (open GOP) can follow pictures we never
+    // decoded. FFmpeg makes placeholders for those, but passes them to the GPU as
+    // the keyframe itself, which then predicts from the wrong picture.
+    bool BreaksReferences(const AVPacket* firstPacket) const;
     // Whether hardware decoding failed, as opposed to the stream being damaged.
     bool IsHardwareFailure(int ret) const;
     // Replace the hardware decoder with a software one in the same state.
     int FallBackToSoftware();
+    // Note what's about to make it fall back. The first reason counts.
+    void SetFallbackReason(const char* reason);
     void RememberPacket(const AVPacket* pkt);
     void ClearReplay();
     void ClearPending();
@@ -101,7 +112,9 @@ private:
     AVCodecParameters* m_params = nullptr;
 
     bool m_hardware = false;
+    bool m_started = false;         // got a packet since it was opened or flushed
     bool m_formatRejected = false;  // the GPU can't decode this stream
+    std::atomic<const char*> m_fallbackReason{nullptr};
     std::atomic<bool> m_downloadFailed{false};
     std::atomic<int64_t> m_failedPts{AV_NOPTS_VALUE};  // first frame that failed to download
     AVBufferPool* m_downloadPool = nullptr;  // used by Download only

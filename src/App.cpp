@@ -473,6 +473,10 @@ bool App::Init() {
         m_prefSettings.GetInt("tonemapper", static_cast<int>(Tonemapper::Uncharted2)),
         0, kTonemapperCount - 1));
     m_hdrOutputEnabled = m_prefSettings.GetBool("hdr_output", true);
+    m_hwDecodeMode = static_cast<HWDecode::Mode>(std::clamp(
+        m_prefSettings.GetInt("hw_decode", static_cast<int>(HWDecode::Mode::Auto)),
+        0, HWDecode::kModeCount - 1));
+    HWDecode::SetMode(m_hwDecodeMode);
     {
         std::string customDir = m_prefSettings.GetString("export_custom_dir", "");
         snprintf(m_exportCustomDir, sizeof(m_exportCustomDir), "%s", customDir.c_str());
@@ -807,6 +811,7 @@ void App::Shutdown() {
         m_prefSettings.SetBool("export_use_base_name", m_exportUseBaseName);
         m_prefSettings.SetInt("tonemapper", static_cast<int>(m_tonemapper));
         m_prefSettings.SetBool("hdr_output", m_hdrOutputEnabled);
+        m_prefSettings.SetInt("hw_decode", static_cast<int>(m_hwDecodeMode));
         m_prefSettings.SetInt("recent_max", m_recents.GetMax());
         m_prefSettings.SetBool("recents_remember_marks", m_recentsRememberMarks);
         m_prefSettings.SetBool("recents_remember_playhead", m_recentsRememberPlayhead);
@@ -1018,6 +1023,12 @@ void App::ResetSubtitleState() {
     m_subtitleTracks = m_player.GetSubtitleTracks(); // embedded tracks; externals appended later
 }
 
+void App::SetHWDecodeMode(HWDecode::Mode mode) {
+    m_hwDecodeMode = mode;
+    HWDecode::SetMode(mode);
+    m_player.UpdateHardwareDecoding();
+}
+
 void App::ResetSettings() {
     m_showChapters = true;
     m_showWaveform = true;
@@ -1038,6 +1049,7 @@ void App::ResetSettings() {
         m_hdrOutputEnabled = true;
         UpdateHDROutput();
     }
+    SetHWDecodeMode(HWDecode::Mode::Auto);
     m_ui.SetUiScale(GetEffectiveUiScale());
 }
 
@@ -2602,6 +2614,53 @@ void App::Render() {
                     m_subtitleDelaySec = ms / 1000.0;
                 ImGui::SameLine(0, st.ItemInnerSpacing.x);
                 if (ImGui::Button("0##subdelay")) m_subtitleDelaySec = 0.0;
+            }
+            ImGui::Separator();
+            // Hardware decoding: a button per mode, then what the current frame used.
+            {
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextUnformatted("Hardware Decoding");
+                ImGui::SameLine();
+                static constexpr struct { const char* label; HWDecode::Mode mode; const char* tip; } kModes[] = {
+                    {"Off", HWDecode::Mode::Off, "Always use software decoding."},
+                    {"On", HWDecode::Mode::On, "Use hardware decoding whenever the GPU supports the format."},
+                    {"Auto", HWDecode::Mode::Auto, "Use hardware decoding for formats where that is usually faster."},
+                };
+                const ImGuiStyle& st = ImGui::GetStyle();
+                const float stateW = ImGui::CalcTextSize("off").x;
+                float rowW = st.ItemSpacing.x + stateW;
+                for (const auto& m : kModes)
+                    rowW += ImGui::CalcTextSize(m.label).x + st.FramePadding.x * 2.0f;
+                rowW += st.ItemInnerSpacing.x * (std::size(kModes) - 1);
+                float avail = ImGui::GetContentRegionAvail().x;
+                if (avail > rowW)
+                    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (avail - rowW));
+
+                // The command line wins over the setting, see HWDecode::GetMode.
+                const HWDecode::Mode mode = HWDecode::GetMode();
+                ImGui::BeginDisabled(HWDecode::IsModeForced());
+                ImGui::PushID("hwdecode");
+                for (const auto& m : kModes) {
+                    if (&m != kModes) ImGui::SameLine(0, st.ItemInnerSpacing.x);
+                    const bool selected = m.mode == mode;
+                    if (selected) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.3f, 0.5f, 0.8f, 1.0f));
+                    if (ImGui::Button(m.label)) SetHWDecodeMode(m.mode);
+                    if (selected) ImGui::PopStyleColor();
+                    TooltipFor(m.tip);
+                }
+                ImGui::PopID();
+                ImGui::EndDisabled();
+
+                ImGui::SameLine();
+                const float stateX = ImGui::GetCursorPosX();
+                if (const char* reason = m_player.GetDecodeReason()) {
+                    ImGui::TextDisabled("%s", m_player.IsHardwareDecoded() ? "on" : "off");
+                    TooltipFor(reason);
+                    ImGui::SameLine();
+                }
+                // Same width for both, or the menu would resize.
+                ImGui::SetCursorPosX(stateX);
+                ImGui::Dummy(ImVec2(stateW, 0.0f));
             }
             ImGui::EndMenu();
         }

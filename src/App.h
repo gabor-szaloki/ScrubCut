@@ -3,6 +3,7 @@
 #include "ui/UIManager.h"
 #include "ui/VideoTexture.h"
 #include "ui/VideoTonemap.h"
+#include "core/HWDecode.h"
 #include "core/Player.h"
 #include "core/SegmentManager.h"
 #include "core/WaveformExtractor.h"
@@ -155,6 +156,7 @@ private:
     // Cycle the HDR->SDR tone-mapping operator by +1/-1 and flash its name.
     void CycleTonemapper(int dir);
     void FlashTonemapper();
+    void SetHWDecodeMode(HWDecode::Mode mode);
     void FlashSubtitleDelay();
     // Status label for chapter `index`: its title, or "Chapter N" if untitled.
     std::string ChapterLabel(int index) const;
@@ -388,6 +390,7 @@ private:
     VideoTonemap m_tonemap;          // YUV -> RGB / tone-map / HDR-passthrough pass (lazy init)
     // Selected HDR->SDR tone-mapping operator (View > HDR, persisted in prefs).
     Tonemapper m_tonemapper = Tonemapper::Uncharted2;
+    HWDecode::Mode m_hwDecodeMode = HWDecode::Mode::Auto;  // the saved preference
     // State last applied to m_displayTexture, so a change while paused (no new
     // frame arriving) still triggers a re-tonemap of the held frame.
     Tonemapper m_lastProcessedTonemapper = Tonemapper::Uncharted2;

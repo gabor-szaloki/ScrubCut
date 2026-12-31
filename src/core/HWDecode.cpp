@@ -14,6 +14,8 @@ extern "C" {
 #include <libavutil/hwcontext.h>
 }
 
+using HWDecode::Mode;
+
 namespace {
 
 #ifdef _WIN32
@@ -26,6 +28,8 @@ constexpr AVPixelFormat kPixelFormat = AV_PIX_FMT_VIDEOTOOLBOX;
 constexpr AVHWDeviceType kDeviceType = AV_HWDEVICE_TYPE_NONE;
 constexpr AVPixelFormat kPixelFormat = AV_PIX_FMT_NONE;
 #endif
+
+Mode s_mode = Mode::Auto;  // main thread only
 
 std::mutex s_mutex;
 bool s_started = false;
@@ -80,42 +84,58 @@ AVPixelFormat PixelFormat() {
     return kPixelFormat;
 }
 
-bool ShouldUse(const AVCodecParameters* par) {
-    if (!par || kDeviceType == AV_HWDEVICE_TYPE_NONE || CommandLine::Get().HasFlag("-swdecode"))
-        return false;
+void SetMode(Mode mode) {
+    s_mode = mode;
+}
+
+Mode GetMode() {
+    if (CommandLine::Get().HasFlag("-swdecode")) return Mode::Off;
+    if (CommandLine::Get().HasFlag("-hwdecode")) return Mode::On;
+    return s_mode;
+}
+
+bool IsModeForced() {
+    return CommandLine::Get().HasFlag("-swdecode") || CommandLine::Get().HasFlag("-hwdecode");
+}
+
+const char* WhyNot(const AVCodecParameters* par) {
+    if (GetMode() == Mode::Off)
+        return IsModeForced() ? "Turned off by -swdecode on the command line." : "Off is selected.";
+    if (!par || kDeviceType == AV_HWDEVICE_TYPE_NONE)
+        return "Hardware decoding isn't available.";
 
     switch (par->codec_id) {
         case AV_CODEC_ID_H264:
         case AV_CODEC_ID_HEVC:
         case AV_CODEC_ID_VP9:
         case AV_CODEC_ID_AV1: break;
-        default: return false;
+        default: return "Hardware decoding only supports H.264, HEVC, VP9 and AV1.";
     }
     // GPUs decode 4:2:0 in 8 or 10 bits, into surfaces of even size. (Most do
     // not take 10-bit H.264: VideoDecoder finds out and falls back.)
     if (par->format != AV_PIX_FMT_YUV420P && par->format != AV_PIX_FMT_YUVJ420P &&
         par->format != AV_PIX_FMT_YUV420P10)
-        return false;
+        return "Hardware decoding only supports 8 and 10-bit 4:2:0 video.";
     if ((par->width | par->height) & 1)
-        return false;
+        return "The GPU can't decode video with an odd width or height.";
 
     if (!HasDecoder(par->codec_id))
-        return false;
+        return "The GPU can't decode this codec.";
 #ifdef __APPLE__
     // Apple's decoder takes about the same time whatever the bitrate, and FFmpeg
     // makes it convert every 8-bit picture (to be OpenGL compatible), so seeks
     // are only faster than in software for the formats that are heavy there.
     // VP9 varies: software is slow on files without tiles and frame-parallel
     // mode, which the stream parameters don't tell.
-    return CommandLine::Get().HasFlag("-hwdecode") ||
-           (par->format == AV_PIX_FMT_YUV420P10 && par->codec_id != AV_CODEC_ID_H264);
-#else
-    return true;
+    if (GetMode() == Mode::Auto &&
+        (par->format != AV_PIX_FMT_YUV420P10 || par->codec_id == AV_CODEC_ID_H264))
+        return "Auto uses software decoding for this format, as that's usually faster.";
 #endif
+    return nullptr;
 }
 
 void WarmUp() {
-    if (CommandLine::Get().HasFlag("-swdecode")) return;
+    if (GetMode() == Mode::Off) return;
     std::lock_guard<std::mutex> lock(s_mutex);
     StartLocked();
 }
