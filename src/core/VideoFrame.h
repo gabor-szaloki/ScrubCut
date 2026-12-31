@@ -59,7 +59,6 @@ struct VideoFrame {
 
     bool hardware = false;  // decoded by the GPU
     const char* fallbackReason = nullptr;  // see VideoDecoder::FallbackReason
-    bool keyframe = false;  // GOP boundary — drives the frame cache's window policy
 
     // YUV frames: owned reference to the decoded planes. The decoder may still
     // be reading them as a reference picture, so never write to them.

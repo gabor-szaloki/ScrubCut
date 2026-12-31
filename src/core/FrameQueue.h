@@ -86,16 +86,6 @@ public:
         m_interrupt = false;
     }
 
-    // Wait until queue has at least one frame, an abort/interrupt occurs,
-    // or `timeoutMs` elapses. Used by StepFrame to tick the pipeline once.
-    // Returns true if a frame is now available.
-    bool WaitForOne(int timeoutMs) {
-        std::unique_lock<std::mutex> lock(m_mutex);
-        return m_condPop.wait_for(lock, std::chrono::milliseconds(timeoutMs),
-            [&] { return !m_queue.empty() || m_abort || m_interrupt; })
-            && !m_queue.empty();
-    }
-
     int Size() {
         std::lock_guard<std::mutex> lock(m_mutex);
         return static_cast<int>(m_queue.size());
