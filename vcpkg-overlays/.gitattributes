@@ -1,0 +1,3 @@
+# Like vcpkg's own: keep ports and patches byte for byte, also on Windows.
+* -text
+*.patch -whitespace
