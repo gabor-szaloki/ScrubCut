@@ -143,7 +143,8 @@ void VideoDecoder::Close() {
 AVPixelFormat VideoDecoder::ChooseFormat(AVCodecContext* ctx, const AVPixelFormat* formats) {
     auto* self = static_cast<VideoDecoder*>(ctx->opaque);
     for (const AVPixelFormat* f = formats; *f != AV_PIX_FMT_NONE; ++f)
-        if (*f == HWDecode::PixelFormat() && !self->LosesCropOffset(ctx))
+        if (*f == HWDecode::PixelFormat() && !self->CropsTooMuch(ctx) &&
+            !self->LosesCropOffset(ctx))
             return *f;
     // Not offered, offered and failed, or known to go wrong. The codec could go
     // on in software, but single-threaded (and AV1 not at all), so stop it and
@@ -151,6 +152,19 @@ AVPixelFormat VideoDecoder::ChooseFormat(AVCodecContext* ctx, const AVPixelForma
     self->SetFallbackReason("The GPU can't decode this video's format.");
     self->m_formatRejected = true;
     return AV_PIX_FMT_NONE;
+}
+
+bool VideoDecoder::CropsTooMuch(const AVCodecContext* ctx) {
+#ifdef _WIN32
+    if (ctx->coded_width <= FFALIGN(ctx->width, 16) &&
+        ctx->coded_height <= FFALIGN(ctx->height, 16))
+        return false;
+    SetFallbackReason(kCropReason);
+    return true;
+#else
+    (void)ctx;
+    return false;
+#endif
 }
 
 bool VideoDecoder::LosesCropOffset(const AVCodecContext* ctx) {
@@ -252,7 +266,7 @@ void VideoDecoder::SetFallbackReason(const char* reason) {
 
 int VideoDecoder::FallBackToSoftware() {
     PROFILE_SCOPE();
-    SetFallbackReason(DownloadFailed() ? "Copying a frame from the GPU failed."
+    SetFallbackReason(DownloadFailed() ? "Getting a frame from the GPU failed."
                                        : "The GPU failed to decode this video.");
     LOG_WARN("Switching to software decoding: %s", FallbackReason());
 
@@ -453,11 +467,7 @@ bool VideoDecoder::Download(AVFrame* frame) {
 #endif
     if (ret < 0) {
         av_frame_free(&sw);
-        if (!DownloadFailed()) {
-            LOG_WARN("Copying a frame from the GPU failed: %s", ff::ErrorString(ret).c_str());
-            m_failedPts.store(frame->pts, std::memory_order_relaxed);
-            m_downloadFailed.store(true, std::memory_order_release);
-        }
+        SetDownloadFailed(frame, ff::ErrorString(ret).c_str());
         return false;
     }
 
@@ -467,6 +477,27 @@ bool VideoDecoder::Download(AVFrame* frame) {
     av_frame_unref(frame);
     av_frame_move_ref(frame, sw);
     av_frame_free(&sw);
+    return true;
+}
+
+void VideoDecoder::SetDownloadFailed(const AVFrame* frame, const char* error) {
+    if (DownloadFailed()) return;
+    LOG_WARN("Getting a frame from the GPU failed: %s", error);
+    m_failedPts.store(frame->pts, std::memory_order_relaxed);
+    m_downloadFailed.store(true, std::memory_order_release);
+}
+
+bool VideoDecoder::CanDrawDirectly(const AVFrame* frame) const {
+    return !(m_cropTop | m_cropLeft) && HWDecode::CanDrawDirectly(frame);
+}
+
+bool VideoDecoder::WaitDecoded(AVFrame* frame) {
+    if (!HWDecode::WaitDecoded(frame)) {
+        SetDownloadFailed(frame, "the GPU was reset or removed");
+        return false;
+    }
+    frame->width -= static_cast<int>(m_cropRight);
+    frame->height -= static_cast<int>(m_cropBottom);
     return true;
 }
 

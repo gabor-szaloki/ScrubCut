@@ -2,6 +2,8 @@
 
 #include "util/FFmpegUtils.h"
 
+struct SDL_GPUDevice;
+
 // Hardware video decoding: the platform's decode API, the GPU device all
 // decoders share, and which files use it. VideoDecoder does the decoding.
 // D3D12VA on Windows, VideoToolbox on macOS.
@@ -33,6 +35,17 @@ void WarmUp();
 // New reference to the device, or nullptr if it can't be created. Waits for a
 // WarmUp in progress, and creates the device if there wasn't one.
 AVBufferRef* RefDevice();
+
+// Tell which GPU device draws the video, so frames can be drawn right from the
+// decoder's textures. nullptr: always copy them. -copyframes forces that too.
+void SetRenderDevice(SDL_GPUDevice* device);
+
+// Whether the render device can sample this hardware frame as it is.
+bool CanDrawDirectly(const AVFrame* frame);
+
+// Wait until the GPU has finished decoding this frame. Returns false if it never
+// will, as the GPU was reset or removed.
+bool WaitDecoded(const AVFrame* frame);
 
 // Release the device. Must precede Profiler::Shutdown().
 void Shutdown();

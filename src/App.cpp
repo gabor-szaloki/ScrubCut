@@ -567,6 +567,7 @@ bool App::Init() {
     }
     LOG_INFO("GPU driver: %s", SDL_GetGPUDeviceDriver(m_gpuDevice));
 
+    HWDecode::SetRenderDevice(m_gpuDevice);
     // After the device above, which makes this one quick to create.
     HWDecode::WarmUp();
 

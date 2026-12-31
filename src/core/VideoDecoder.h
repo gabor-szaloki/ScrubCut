@@ -7,8 +7,9 @@
 #include <functional>
 
 // Decodes in software, or in hardware when asked to. Hardware frames stay on the
-// GPU until Download(). If hardware can't decode the stream, or fails later on,
-// the decoder carries on in software from the same frame.
+// GPU until Download(), or for good if they can be drawn from there. If hardware
+// can't decode the stream, or fails later on, the decoder carries on in software
+// from the same frame.
 class VideoDecoder {
 public:
     VideoDecoder() = default;
@@ -38,7 +39,13 @@ public:
     // this frame again.
     bool Download(AVFrame* frame);
 
-    // Whether a Download failed and the switch to software is still to come
+    // Whether a hardware frame can be drawn from the GPU memory it's in. Then call
+    // WaitDecoded instead of Download. Same rules, but the frame stays there, and may
+    // be smaller than its texture: only the top left part is to be shown.
+    bool CanDrawDirectly(const AVFrame* frame) const;
+    bool WaitDecoded(AVFrame* frame);
+
+    // Whether one of these failed and the switch to software is still to come
     // (with the next packet, frame or flush).
     bool DownloadFailed() const { return m_downloadFailed.load(std::memory_order_acquire); }
 
@@ -85,6 +92,10 @@ private:
     // Whether FFmpeg's VideoToolbox decoder would show the picture shifted,
     // because it ignores how much is cropped off at the left and top.
     bool LosesCropOffset(const AVCodecContext* ctx);
+    // Whether FFmpeg's D3D12 decoder would write outside its textures. It makes them
+    // as big as the cropped picture, but the GPU decodes all of it, in 16x16 blocks.
+    // NVIDIA's driver then removes the device, and with it all that the app draws.
+    bool CropsTooMuch(const AVCodecContext* ctx);
     // Whether FFmpeg's D3D12 decoder would get the pictures from here on wrong.
     // An H.264 keyframe that isn't an IDR (open GOP) can follow pictures we never
     // decoded. FFmpeg makes placeholders for those, but passes them to the GPU as
@@ -99,6 +110,8 @@ private:
     void RememberPacket(const AVPacket* pkt);
     void ClearReplay();
     void ClearPending();
+    // A frame couldn't be read. Has the decoder switch to software.
+    void SetDownloadFailed(const AVFrame* frame, const char* error);
     int SendToCodec(const AVPacket* pkt);
     int ReceiveFromCodec(AVFrame* frame);
 

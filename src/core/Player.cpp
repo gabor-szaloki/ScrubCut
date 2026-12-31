@@ -798,15 +798,20 @@ VideoFramePtr Player::AcquirePooledFrame() {
 VideoFramePtr Player::PrepareFrame(VideoDecoder& decoder, FrameConverter& conv, AVFrame* frame) {
     PROFILE_SCOPE();
     const bool hardware = frame->hw_frames_ctx != nullptr;
-    if (!decoder.Download(frame))
+    // Frames the GPU decoded are best left there. Only without the GPU video pass, or
+    // if it can't sample them, they have to be copied.
+    const bool direct = hardware && m_yuvOutput && decoder.CanDrawDirectly(frame);
+    if (!(direct ? decoder.WaitDecoded(frame) : decoder.Download(frame)))
         return nullptr;
     VideoFramePtr cf;
     if (m_yuvOutput) {
         // Not pooled: the planes belong to the decoder's own buffer pool, and
         // must go back to it as soon as the last user drops the frame.
         cf = std::make_shared<VideoFrame>();
-        if (!FrameConverter::WrapYUV(frame, m_streamColor, *cf))
+        if (!FrameConverter::WrapYUV(frame, m_streamColor, *cf)) {
+            if (direct) return nullptr;  // out of memory, as the format is fine
             cf.reset();
+        }
     }
     if (!cf) {
         cf = AcquirePooledFrame();
@@ -1377,6 +1382,22 @@ const VideoFrame* Player::DisplayFrame(VideoFramePtr frame) {
 
 // --- TryGetVideoFrame (used during playback) ---
 
+void Player::StartClockAt(double sec) {
+    m_waitingForResumeFrame = false;
+    if (m_hasAudio) {
+        // Start the clock where the audio content resumes rather than at this
+        // frame's pts — the first queued frame can be up to one frame ahead of
+        // the pause point, and anchoring there would fast-forward the clock
+        // relative to the audio on every resume, leaving the rate servo a ~frame
+        // of lag to grind away each time.
+        double audioPos = m_audioOutput.GetPlaybackPosition();
+        if (std::fabs(audioPos - sec) < 0.150) sec = audioPos;
+    }
+    m_clock.SetTime(sec);
+    m_clock.SetPaused(false);
+    if (m_hasAudio) m_audioOutput.Resume();
+}
+
 const VideoFrame* Player::TryGetVideoFrame() {
     if (!m_hasMedia) return nullptr;
     PROFILE_SCOPE();
@@ -1403,27 +1424,18 @@ const VideoFrame* Player::TryGetVideoFrame() {
         while (true) {
             int64_t pts = m_videoFrameQueue.PeekPts();
             if (pts == AV_NOPTS_VALUE) {
+                // Resuming on the last frame, there is none to wait for. Audio can
+                // still go on.
+                if (m_eof && m_drainedGen.load() == m_pipelineFlushGen.load() &&
+                    m_decodedFrameQueue.Size() == 0)
+                    StartClockAt(m_resumeTime);
                 return nullptr; // no frames yet, keep waiting
             }
             double frameSec = static_cast<double>(pts) * av_q2d(tb);
             if (frameSec >= m_resumeTime - frameDur &&
                 (m_resumePts == AV_NOPTS_VALUE || pts >= m_resumePts)) {
                 // This frame is at or near our resume point — start playback
-                m_waitingForResumeFrame = false;
-                // Start the clock where the audio content resumes rather
-                // than at this frame's pts — the first queued frame can be
-                // up to one frame ahead of the pause point, and anchoring
-                // there would fast-forward the clock relative to the audio
-                // on every resume, leaving the rate servo a ~frame of lag
-                // to grind away each time.
-                double startSec = frameSec;
-                if (m_hasAudio) {
-                    double audioPos = m_audioOutput.GetPlaybackPosition();
-                    if (std::fabs(audioPos - frameSec) < 0.150) startSec = audioPos;
-                }
-                m_clock.SetTime(startSec);
-                m_clock.SetPaused(false);
-                if (m_hasAudio) m_audioOutput.Resume();
+                StartClockAt(frameSec);
                 break;
             }
             // Drop this frame — it's before our resume point
@@ -1685,9 +1697,6 @@ void Player::VideoDecodeThread() {
     AVFrame* frame = av_frame_alloc();
     AVFrame* held = nullptr;  // frame awaiting push (preserved across park)
     uint64_t heldGen = 0;
-    // Flush generation whose decoder was drained at EOF. Not "has m_eof been
-    // false since": on a very short file it can flip back before we look.
-    uint64_t drainedGen = UINT64_MAX;
 
     while (true) {
         if (!WorkerParkOrExit()) break;
@@ -1706,7 +1715,9 @@ void Player::VideoDecodeThread() {
         // EOF idle: drain decoder once, then poll until state changes.
         if (m_eof.load(std::memory_order_relaxed) && m_videoPacketQueue.Empty()) {
             const uint64_t gen = m_pipelineFlushGen.load(std::memory_order_relaxed);
-            if (drainedGen != gen) {
+            // Not "has m_eof been false since": on a very short file it can flip
+            // back before we look.
+            if (m_drainedGen.load(std::memory_order_relaxed) != gen) {
                 m_videoDecoder.DrainAtEOF(frame, [&](AVFrame* f) {
                     if (m_decodedFrameQueue.Push(f)) return true;
                     // Park requested. Save for redelivery, drain the rest after.
@@ -1716,7 +1727,7 @@ void Player::VideoDecodeThread() {
                     return false;
                 });
                 if (held) continue;  // top-of-loop handles the park
-                drainedGen = gen;
+                m_drainedGen.store(gen);
             }
             std::unique_lock<std::mutex> lk(m_pipelineMutex);
             m_pipelineCv.wait_for(lk, std::chrono::milliseconds(50), [&] {
@@ -1756,7 +1767,8 @@ void Player::VideoDecodeThread() {
 }
 
 // Convert stage: decoded AVFrames in, display-ready VideoFrames out. Usually
-// just takes a reference (the GPU converts); hardware frames are copied to
+// just takes a reference (the GPU converts), after waiting for the GPU if that
+// decoded the frame. Hardware frames that can't be drawn directly are copied to
 // system memory and formats that need sws_scale are converted here. Running that
 // on its own thread keeps it parallel to decoding — together they can't sustain
 // high-speed playback rates serially — and keeps both off the main thread.

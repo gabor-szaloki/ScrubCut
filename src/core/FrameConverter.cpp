@@ -142,7 +142,9 @@ bool FrameConverter::ConvertInto(const AVFrame* frame, const VideoColorTags& str
 }
 
 bool FrameConverter::WrapYUV(const AVFrame* frame, const VideoColorTags& stream, VideoFrame& dst) {
-    const AVPixelFormat fmt = static_cast<AVPixelFormat>(frame->format);
+    const AVPixelFormat fmt = frame->hw_frames_ctx
+        ? reinterpret_cast<const AVHWFramesContext*>(frame->hw_frames_ctx->data)->sw_format
+        : static_cast<AVPixelFormat>(frame->format);
     const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(fmt);
     constexpr uint64_t kUnsupported = AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_PAL |
         AV_PIX_FMT_FLAG_BE | AV_PIX_FMT_FLAG_BITSTREAM | AV_PIX_FMT_FLAG_HWACCEL |

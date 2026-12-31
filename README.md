@@ -156,6 +156,7 @@ Shortcuts are grouped the same way as the in-app help panel (press **?**).
 | `-profile-wait`  | Like `-profile`, but block at launch until a Tracy viewer connects so the startup flow is fully captured. |
 | `-log`           | Allocate a console for stdout/stderr (Windows only)             |
 | `-cpuconvert`    | Convert video colors on the CPU instead of the GPU, to rule out GPU issues when colors look wrong. |
+| `-copyframes`    | Copy video frames decoded on the GPU to system memory and back before drawing them, to rule out driver issues when the picture looks wrong. |
 | `-hwdecode` / `-swdecode` | Force video decoding on the GPU or the CPU, overriding **Media > Hardware Decoding**. |
 | `-gpudebug` / `-nogpudebug` | Force GPU API validation on or off (default: on in debug builds, off in release). |
 | `-resetlayout`   | Reset the docked panel layout to defaults                       |

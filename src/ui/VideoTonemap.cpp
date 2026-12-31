@@ -19,6 +19,8 @@ struct TonemapParams {
     int32_t input;       // 0 = RGB, 1 = planar YUV, 2 = Y + interleaved UV
     float chroma[4];     // luma uv -> chroma uv: scale xy, offset zw
     float toRGB[3][4];
+    float texScale[4];   // uv of the picture -> uv of the texture: luma xy, chroma xy
+    float texLimit[4];   // highest uv that doesn't blend in what's cropped off
 };
 
 // Map luma uv to chroma uv along one axis. `pos` is where the first chroma
@@ -28,6 +30,15 @@ static void ChromaMapping(int lumaSize, int log2Sub, float pos, float& scale, fl
     const float chromaSize = static_cast<float>(AV_CEIL_RSHIFT(lumaSize, log2Sub));
     scale = static_cast<float>(lumaSize) / (sub * chromaSize);
     offset = (0.5f - (0.5f + pos) / sub) / chromaSize;
+}
+
+// Show only the first `size` of `textureSize` texels along one axis.
+static void CropMapping(int size, int textureSize, float& scale, float& limit) {
+    scale = 1.0f;
+    limit = 2.0f;  // off: the sampler clamps at the texture's edge
+    if (size >= textureSize) return;
+    scale = static_cast<float>(size) / static_cast<float>(textureSize);
+    limit = (static_cast<float>(size) - 0.5f) / static_cast<float>(textureSize);
 }
 
 // Create the fullscreen-triangle vertex shader and one of our fragment shaders,
@@ -190,6 +201,14 @@ void VideoTonemap::RecordRenderPass(SDL_GPUCommandBuffer* cmd, const VideoSource
     params.outputMode = hdrPassthrough ? 1 : 0;
     params.headroom = headroom;
     params.whiteNits = whiteNits;
+    const int subW = src.isYUV ? src.yuv.log2ChromaW : 0;
+    const int subH = src.isYUV ? src.yuv.log2ChromaH : 0;
+    CropMapping(src.width, src.textureWidth, params.texScale[0], params.texLimit[0]);
+    CropMapping(src.height, src.textureHeight, params.texScale[1], params.texLimit[1]);
+    CropMapping(AV_CEIL_RSHIFT(src.width, subW), AV_CEIL_RSHIFT(src.textureWidth, subW),
+                params.texScale[2], params.texLimit[2]);
+    CropMapping(AV_CEIL_RSHIFT(src.height, subH), AV_CEIL_RSHIFT(src.textureHeight, subH),
+                params.texScale[3], params.texLimit[3]);
     if (src.isYUV) {
         params.input = (src.yuv.planes == 2) ? 2 : 1;
         ChromaMapping(src.width, src.yuv.log2ChromaW, src.yuv.chromaPosX,

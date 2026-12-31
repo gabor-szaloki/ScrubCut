@@ -3,15 +3,26 @@
 #include "util/Log.h"
 #include "util/Profiler.h"
 
+#include <SDL3/SDL_gpu.h>
+#include <SDL3/SDL_properties.h>
+
+#include <atomic>
 #include <future>
 #include <mutex>
 
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#endif
 #ifdef __APPLE__
 #include <VideoToolbox/VideoToolbox.h>
 #endif
 
 extern "C" {
 #include <libavutil/hwcontext.h>
+#ifdef _WIN32
+#include <libavutil/hwcontext_d3d12va.h>
+#endif
 }
 
 using HWDecode::Mode;
@@ -35,6 +46,7 @@ std::mutex s_mutex;
 bool s_started = false;
 std::future<AVBufferRef*> s_pending;
 AVBufferRef* s_device = nullptr;
+std::atomic<void*> s_renderDevice{nullptr};  // the platform's own device object
 
 AVBufferRef* CreateDevice() {
     PROFILE_SCOPE_N("HWDecode::CreateDevice");
@@ -44,6 +56,13 @@ AVBufferRef* CreateDevice() {
         LOG_WARN("Hardware decoding unavailable: %s", ff::ErrorString(ret).c_str());
         return nullptr;
     }
+#ifdef _WIN32
+    // Drawing a frame while the decoder still reads it as a reference picture, from
+    // another queue, is only allowed with this flag. It didn't cost any speed.
+    auto* hw = reinterpret_cast<AVHWDeviceContext*>(device->data);
+    static_cast<AVD3D12VADeviceContext*>(hw->hwctx)->resource_flags |=
+        D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+#endif
     return device;
 }
 
@@ -147,6 +166,57 @@ AVBufferRef* RefDevice() {
     if (s_pending.valid())
         s_device = s_pending.get();
     return s_device ? av_buffer_ref(s_device) : nullptr;
+}
+
+void SetRenderDevice(SDL_GPUDevice* device) {
+    void* native = nullptr;
+#ifdef _WIN32
+    // From our SDL patch, see vcpkg-overlays/sdl3. Not set by other drivers.
+    if (device && !CommandLine::Get().HasFlag("-copyframes"))
+        native = SDL_GetPointerProperty(SDL_GetGPUDeviceProperties(device),
+                                        "SDL.gpu.device.d3d12.device", nullptr);
+#else
+    (void)device;
+#endif
+    s_renderDevice.store(native, std::memory_order_relaxed);
+}
+
+bool CanDrawDirectly(const AVFrame* frame) {
+    void* renderDevice = s_renderDevice.load(std::memory_order_relaxed);
+    if (!renderDevice || !frame->hw_frames_ctx || frame->format != kPixelFormat)
+        return false;
+#ifdef _WIN32
+    const auto* frames = reinterpret_cast<const AVHWFramesContext*>(frame->hw_frames_ctx->data);
+    if (frames->sw_format != AV_PIX_FMT_NV12 && frames->sw_format != AV_PIX_FMT_P010)
+        return false;
+    // Not the same with two GPUs, when one decodes and the other one draws. Windows
+    // has only one device object per GPU, so comparing pointers is enough.
+    if (static_cast<const AVD3D12VADeviceContext*>(frames->device_ctx->hwctx)->device != renderDevice)
+        return false;
+    const auto* d3d = reinterpret_cast<const AVD3D12VAFrame*>(frame->data[0]);
+    const D3D12_RESOURCE_DESC desc = d3d->texture->GetDesc();
+    // The video pass can leave out the right and bottom, but nothing else.
+    return desc.DepthOrArraySize == 1 && desc.Width >= static_cast<UINT64>(frame->width) &&
+           desc.Height >= static_cast<UINT>(frame->height) &&
+           !(frame->crop_left | frame->crop_right | frame->crop_top | frame->crop_bottom);
+#else
+    return false;
+#endif
+}
+
+bool WaitDecoded(const AVFrame* frame) {
+    PROFILE_WAIT_SCOPE_N("HWDecode::WaitDecoded");
+#ifdef _WIN32
+    const AVD3D12VASyncContext& sync = reinterpret_cast<const AVD3D12VAFrame*>(frame->data[0])->sync_ctx;
+    // Without an event, this returns once the fence is there.
+    if (sync.fence->GetCompletedValue() < sync.fence_value &&
+        FAILED(sync.fence->SetEventOnCompletion(sync.fence_value, nullptr)))
+        return false;
+    return sync.fence->GetCompletedValue() != UINT64_MAX;  // device lost
+#else
+    (void)frame;
+    return true;
+#endif
 }
 
 void Shutdown() {

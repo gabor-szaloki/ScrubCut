@@ -354,6 +354,8 @@ private:
     // gets discarded. Without this, Pause would leak the packet across a
     // subsequent Seek.
     std::atomic<uint64_t> m_pipelineFlushGen{0};
+    // Flush generation whose decoder was drained at EOF: no more frames will come.
+    std::atomic<uint64_t> m_drainedGen{UINT64_MAX};
 
     // True when stepping moved the displayed frame to where the main decoder
     // can't go on from. Play() then re-seeks it first.
@@ -376,6 +378,7 @@ private:
     // threads arrives at or after m_resumeTime. Prevents fast-forward on Play.
     bool m_waitingForResumeFrame = false;
     double m_resumeTime = 0.0;
+    void StartClockAt(double sec);  // the end of that wait
     int64_t m_resumePts = AV_NOPTS_VALUE;  // displayed frame: don't go back before it
 
     // Volume

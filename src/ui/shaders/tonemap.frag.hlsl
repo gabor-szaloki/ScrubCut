@@ -23,6 +23,8 @@ cbuffer TonemapParams : register(b0, space3) {
     int uInput;       // 0 = RGB, 1 = planar Y/U/V, 2 = Y + interleaved UV
     float4 uChroma;   // chroma uv = luma uv * xy + zw (subsampling and siting)
     float4 uToRGB[3]; // R'G'B' = dot(row, (Y, U, V, 1))
+    float4 uTexScale; // picture uv -> texture uv: luma xy, chroma xy
+    float4 uTexLimit; // highest texture uv that's still picture, same order
 };
 
 // SMPTE ST 2084 (PQ) EOTF: encoded [0,1] -> linear, 1.0 == 10000 nits.
@@ -174,8 +176,8 @@ float3 srgb(float3 c) {
 // Encoded R'G'B' of the source pixel. Drawn 1:1, so luma hits texel centers;
 // chroma is interpolated up to full resolution.
 float3 sampleSource(float2 uv) {
-    float4 t0 = uTex0.Sample(uSmp0, uv);
-    float2 cuv = uv * uChroma.xy + uChroma.zw;
+    float4 t0 = uTex0.Sample(uSmp0, min(uv * uTexScale.xy, uTexLimit.xy));
+    float2 cuv = min((uv * uChroma.xy + uChroma.zw) * uTexScale.zw, uTexLimit.zw);
     float2 t1 = uTex1.Sample(uSmp1, cuv).rg;
     float t2 = uTex2.Sample(uSmp2, cuv).r;
     if (uInput == 0)
