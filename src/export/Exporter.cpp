@@ -1409,7 +1409,8 @@ bool Exporter::ExportSegmentGIF(const std::string& inputPath,
     auto slotFor = [&](int64_t relPts) {
         return av_rescale_q_rnd(relPts, srcTimeBase, slotTb, AV_ROUND_UP);
     };
-    const int64_t outIntervalTs = ff::SecondsToPts(1.0 / srcSampleFps, srcTimeBase) + 1;
+    const int64_t outIntervalTs =
+        static_cast<int64_t>(1.0 / srcSampleFps / av_q2d(srcTimeBase)) + 1;
     AVFrame* held = av_frame_alloc();  // newest source frame, not yet output
     bool haveHeld = false;
     int64_t heldEnd = 0;   // when it stops showing (relative pts)

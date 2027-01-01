@@ -365,7 +365,7 @@ void Player::Play() {
         ParkPipeline();  // idempotent if already parked
         FlushPipelineState();
         AVRational tb = m_demuxer.GetVideoTimeBase();
-        double seekSec = (m_lastDisplayedPts + 0.5) * av_q2d(tb);
+        double seekSec = static_cast<double>(m_lastDisplayedPts) * av_q2d(tb);
         SyncSeekAndDecode(seekSec, /*clearCache=*/false);
         m_needsResync = false;
     }
@@ -1002,7 +1002,7 @@ bool Player::SyncSeekAndDecode(double targetSec, bool clearCache, bool skipUnnee
 
     // Decode forward until we reach the target PTS
     AVRational tb = m_demuxer.GetVideoTimeBase();
-    int64_t targetPts = static_cast<int64_t>(targetSec / av_q2d(tb));
+    int64_t targetPts = ff::SecondsToPts(targetSec, tb);
 
     AVPacket* pkt = av_packet_alloc();
     AVFrame* frame = av_frame_alloc();
