@@ -142,7 +142,9 @@ bool FrameConverter::ConvertInto(const AVFrame* frame, const VideoColorTags& str
 }
 
 bool FrameConverter::WrapYUV(const AVFrame* frame, const VideoColorTags& stream, VideoFrame& dst) {
-    const AVPixelFormat fmt = static_cast<AVPixelFormat>(frame->format);
+    const AVPixelFormat fmt = frame->hw_frames_ctx
+        ? reinterpret_cast<const AVHWFramesContext*>(frame->hw_frames_ctx->data)->sw_format
+        : static_cast<AVPixelFormat>(frame->format);
     const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(fmt);
     constexpr uint64_t kUnsupported = AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_PAL |
         AV_PIX_FMT_FLAG_BE | AV_PIX_FMT_FLAG_BITSTREAM | AV_PIX_FMT_FLAG_HWACCEL |
@@ -199,10 +201,14 @@ bool FrameConverter::WrapYUV(const AVFrame* frame, const VideoColorTags& stream,
     const double cScale = texToCode / (fullRange ? maxCode : 224.0 * unit);
     const double cOffset = fullRange ? 128.0 * unit / maxCode : 128.0 / 224.0;
 
+    // Only frames on the GPU still have something to crop.
+    dst.width = frame->width - static_cast<int>(frame->crop_left + frame->crop_right);
+    dst.height = frame->height - static_cast<int>(frame->crop_top + frame->crop_bottom);
+
     double kr, kb;
     SetColor(frame, stream, dst);
     LumaWeights(ResolveColorSpace(frame->colorspace, dst.colorMode,
-                                  frame->width, frame->height), kr, kb);
+                                  dst.width, dst.height), kr, kb);
     const double kg = 1.0 - kr - kb;
     const double cb[3] = { 0.0, -2.0 * kb * (1.0 - kb) / kg, 2.0 * (1.0 - kb) };
     const double cr[3] = { 2.0 * (1.0 - kr), -2.0 * kr * (1.0 - kr) / kg, 0.0 };
@@ -219,8 +225,6 @@ bool FrameConverter::WrapYUV(const AVFrame* frame, const VideoColorTags& stream,
     av_frame_free(&dst.yuvFrame);
     dst.yuvFrame = ref;
     dst.yuv = yuv;
-    dst.width = frame->width;
-    dst.height = frame->height;
     return true;
 }
 

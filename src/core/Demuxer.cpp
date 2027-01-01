@@ -90,7 +90,7 @@ bool Demuxer::Seek(double seconds) {
         return false;
 
     AVRational tb = GetVideoTimeBase();
-    int64_t ts = static_cast<int64_t>(seconds / av_q2d(tb)) +
+    int64_t ts = ff::SecondsToPts(seconds, tb) +
                  av_rescale_q(m_timelineStart, AV_TIME_BASE_Q, tb);
 
     ts = m_seeksBetweenKeyframes ? FindKeyframeBefore(ts) : SkipLateKeyframe(ts);

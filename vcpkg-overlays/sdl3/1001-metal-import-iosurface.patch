@@ -1,0 +1,49 @@
+diff --git a/src/gpu/metal/SDL_gpu_metal.m b/src/gpu/metal/SDL_gpu_metal.m
+--- a/src/gpu/metal/SDL_gpu_metal.m
++++ b/src/gpu/metal/SDL_gpu_metal.m
+@@ -23,6 +23,7 @@
+ 
+ #ifdef SDL_GPU_METAL
+ 
++#include <IOSurface/IOSurfaceRef.h> // ScrubCut
+ #include <Metal/Metal.h>
+ #include <QuartzCore/CoreAnimation.h>
+ 
+@@ -1471,7 +1472,27 @@
+         textureDescriptor.usage |= MTLTextureUsageShaderWrite;
+     }
+ 
+-    texture = [renderer->device newTextureWithDescriptor:textureDescriptor];
++    // ScrubCut: use one plane of an existing IOSurface instead of creating a texture.
++    // The owner must not reuse it before the GPU is done with the texture.
++    IOSurfaceRef surface = (IOSurfaceRef)SDL_GetPointerProperty(createinfo->props, "SDL.gpu.texture.create.metal.iosurface", NULL);
++    if (surface) {
++        textureDescriptor.storageMode = MTLStorageModeShared;
++#ifdef SDL_PLATFORM_MACOS
++        // Other GPUs than Apple's only take surfaces as managed textures
++        bool isAppleGPU = false;
++        if (@available(macOS 10.15, *)) {
++            isAppleGPU = [renderer->device supportsFamily:MTLGPUFamilyApple1];
++        }
++        if (!isAppleGPU) {
++            textureDescriptor.storageMode = MTLStorageModeManaged;
++        }
++#endif
++        texture = [renderer->device newTextureWithDescriptor:textureDescriptor
++                                                   iosurface:surface
++                                                       plane:(NSUInteger)SDL_GetNumberProperty(createinfo->props, "SDL.gpu.texture.create.metal.plane", 0)];
++    } else {
++        texture = [renderer->device newTextureWithDescriptor:textureDescriptor];
++    }
+     if (texture == NULL) {
+         SDL_LogError(SDL_LOG_CATEGORY_GPU, "Failed to create MTLTexture!");
+         return NULL;
+@@ -4579,6 +4600,8 @@
+         renderer->queue = [device newCommandQueue];
+ 
+         renderer->props = SDL_CreateProperties();
++        // ScrubCut: tells that textures can be made from an IOSurface
++        SDL_SetPointerProperty(renderer->props, "SDL.gpu.device.metal.device", (__bridge void *)device);
+         if (verboseLogs) {
+             SDL_LogInfo(SDL_LOG_CATEGORY_GPU, "SDL_GPU Driver: Metal");
+         }

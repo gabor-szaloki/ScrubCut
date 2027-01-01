@@ -41,7 +41,9 @@ public:
 
     void SeekTo(double seconds, bool resumeAfter = false);
     void SeekRelative(double deltaSec);
-    void StepFrame(int direction); // +1 forward, -1 backward
+    // Show the next (+1) or previous (-1) frame, or as soon as it's decoded if it
+    // isn't yet. Only pauses while playing.
+    void StepFrame(int direction);
 
     // Called from the main thread each render frame. Returns the newly due
     // frame, or nullptr if the displayed one stays. Valid until the next call
@@ -51,6 +53,10 @@ public:
     // Whether frames may be handed out as YUV for the renderer to convert
     // (default), or always as RGB converted on the CPU. Call before Open().
     void SetYUVOutput(bool enabled) { m_yuvOutput = enabled; }
+
+    // Apply a changed HWDecode mode to the open file. The seek thread reopens the
+    // decoders and returns to the current position.
+    void UpdateHardwareDecoding();
 
     // Called from the main thread each frame. Handles post-seek resume.
     void PollSeekComplete();
@@ -85,6 +91,10 @@ public:
     // "BT.2020 PQ (HDR)" or "BT.709 (SDR)". Empty when no media is open.
     const std::string& GetColorSpaceLabel() const { return m_videoColorSpaceLabel; }
     const char* GetVideoCodecName() const;
+    // Whether the displayed frame was decoded in hardware, and a sentence for the
+    // user on why (not). False and nullptr before the first frame.
+    bool IsHardwareDecoded() const;
+    const char* GetDecodeReason() const;
     int64_t GetBitRate() const;
     int64_t GetFileSize() const;
 
@@ -166,8 +176,9 @@ private:
     void SetVideoColor(const VideoColorTags& tags);
 
     // Wrap a decoded frame for display: a reference to its YUV planes when the
-    // GPU can convert them, else CPU-converted RGB in a pooled buffer.
-    VideoFramePtr PrepareFrame(FrameConverter& conv, AVFrame* frame);
+    // GPU can convert them, else CPU-converted RGB in a pooled buffer. Copies
+    // hardware frames to system memory first, replacing `frame`.
+    VideoFramePtr PrepareFrame(VideoDecoder& decoder, FrameConverter& conv, AVFrame* frame);
     bool m_yuvOutput = true;  // set only while no file is open
 
     // Recycling pool for CPU-converted frame buffers (full-res 4 B/px, so worth
@@ -181,52 +192,55 @@ private:
     // Staged-frame handoff: the sync decode/step paths (main or seek thread)
     // stage one frame; TryGetVideoFrame (main thread) consumes it. The mutex
     // makes the shared_ptr handoff safe across those threads.
-    bool StageFrame(VideoFramePtr frame, bool putInCache);
+    void StageFrame(VideoFramePtr frame);
     VideoFramePtr TakeStagedFrame();
     void ClearStagedFrame();
     VideoFramePtr m_stagedFrame;
     std::mutex m_stagedFrameMutex;
 
     // Seek to targetSec, then synchronously decode forward to the target frame.
-    // Flushes decoder. Pipeline must be parked. clearCache=false keeps the
-    // step cache — for the resync paths, which re-seek to the frame already
-    // displayed (inside the window), not to a new position.
-    bool SyncSeekAndDecode(double targetSec, bool clearCache = true);
+    // Flushes decoder. Pipeline must be parked.
+    // `skipUnneeded`: don't decode frames before the target that no other refers to.
+    bool SyncSeekAndDecode(double targetSec, bool skipUnneeded = true);
 
-    // Like SyncSeekAndDecode, but lands on the frame with the largest pts that
-    // is STRICTLY LESS than maxPts. Used for backward frame stepping — avoids
-    // snapping back to the current frame when B-frame reordering or keyframe
-    // alignment causes the first decoded pts to already be >= the target.
-    bool SyncSeekAndDecodeBefore(double seekSec, int64_t maxPts);
+    // The step cache: kCacheChunksBehind chunks of frames before the resting
+    // playhead and one after it, regardless of keyframes. Every rest point (pause,
+    // seek landing, step) posts a request, and the seek thread then moves the window
+    // along, one chunk per decode pass. Going back, a pass has to start at a
+    // keyframe, so it can take as long as a seek. The key repeats up to about 30
+    // times a second, so with chunks of 30 frames, holding it is smooth as long as
+    // a pass takes less than a second.
+    static constexpr int kCacheChunkFrames = 30;
+    static constexpr int kCacheChunksBehind = 2;
+    static constexpr int64_t kMaxCacheBytes = 1024ll * 1024 * 1024;  // smaller chunks above that
+    int CacheChunkFrames() const;
+    // How far apart two timestamps can be and still mean the same frame.
+    int64_t CachePtsTolerance() const;
+    void PostCacheRequest(int64_t centerPts);
+    // Do the most urgent pass. Returns whether there may be more to do.
+    bool MaintainCache(int64_t centerPts, const std::function<bool()>& shouldAbort);
+    // Decode from the keyframe at or before `seekPts`, and pass on every frame from
+    // `keepFromPts` on until `onFrame` returns false. Seek thread only.
+    enum class CachePass { Done, FileEnd, Aborted };
+    CachePass DecodeForCache(int64_t seekPts, int64_t keepFromPts,
+                             const std::function<bool()>& shouldAbort,
+                             const std::function<bool(VideoFramePtr)>& onFrame);
+    // Same, but go on from where the last pass stopped.
+    CachePass ContinueForCache(int64_t keepFromPts, const std::function<bool()>& shouldAbort,
+                               const std::function<bool(VideoFramePtr)>& onFrame);
+    std::atomic<int64_t> m_cacheCenter{AV_NOPTS_VALUE};
+    // Last frame out of the cache decoder, if it can go on from there, and whether
+    // every frame has to be decoded (see SyncSeekAndDecode). Seek thread only.
+    int64_t m_cacheDecoderPts = AV_NOPTS_VALUE;
+    bool m_cacheNeedsAll = false;
 
-    // GOP-window frame cache. The cache holds one contiguous run spanning
-    // kCacheGopsBehind + kCacheGopsAhead full GOPs around the resting
-    // playhead. Every rest-point change (pause, seek landing, step) posts a
-    // maintenance request; the seek thread rebuilds/extends the window one
-    // GOP at a time toward the violated edge and trims the far side, so
-    // stepping rarely hits a synchronous decode.
-    static constexpr int kCacheGopsBehind = 1;
-    static constexpr int kCacheGopsAhead = 1;
-    static constexpr int kMaxCacheFrames = 256;  // hard memory safety cap
-    void PostCacheWindowRequest(int64_t centerPts);
-    // One increment of maintenance; returns true while more work may remain.
-    bool MaintainCacheWindow(int64_t centerPts, const std::function<bool()>& shouldAbort);
-    // PTS of the keyframe at/before `sec` (probes the cache demuxer without
-    // decoding). AV_NOPTS_VALUE on failure.
-    int64_t ProbeCacheKeyframeBefore(double sec);
-    // Playback-time shedding (main thread, per displayed frame): the window
-    // is never grown while playing, but GOPs the playhead moves out of the
-    // step-back policy are dropped as it goes — a quick play-pause keeps the
-    // still-relevant part of the window, longer playback releases the memory.
-    void TrimCacheBehindPlayhead(int64_t displayedPts);
-    std::atomic<int64_t> m_cacheWindowCenter{AV_NOPTS_VALUE};
-    int64_t m_cacheBofKf = AV_NOPTS_VALUE;  // window start is the file's first keyframe (seek thread only)
-    bool m_cacheEofSeen = false;            // window end reached EOF (seek thread only)
-
-    // Tick the pipeline once: unpark, wait until at least one frame lands in
-    // m_videoFrameQueue, then re-park. Used by StepFrame(+1) when the queue
-    // is empty. timeoutMs caps the wait.
-    bool TickPipelineOneFrame(int timeoutMs);
+    // Show the frame next to the displayed one if it's cached. Returns false if it
+    // isn't, but should be soon.
+    bool StepFromCache(int direction);
+    int m_pendingStep = 0;  // step that waits for its frame (main thread only)
+    // Displayed frame the main decoder was last lined up with. Play() can go on
+    // from there, or seek if stepping went too far.
+    int64_t m_decoderSyncPts = AV_NOPTS_VALUE;
 
     // Flush queues + decoder; bumps m_pipelineFlushGen so DemuxThread's
     // held packet (if any) is discarded as stale. Pipeline must be parked.
@@ -239,12 +253,16 @@ private:
     std::mutex m_seekMutex;
     std::condition_variable m_seekCv;
     double m_seekRequest = -1.0;          // pending seek target, -1 = none
-    bool m_cacheRequest = false;          // cache-window maintenance pending
+    bool m_cacheRequest = false;          // step cache maintenance pending
     std::atomic<bool> m_seekBusy{false};   // seek thread is working
     std::atomic<double> m_pendingSeekTarget{-1.0}; // for UI: immediate seek target display
     std::atomic<bool> m_seekDone{false};   // seek completed, main thread should check
     std::atomic<bool> m_seekShouldResume{false}; // main thread should call Play()
     std::atomic<bool> m_stopSeekThread{false};
+    bool m_useHardware = false;            // what the decoders were asked for (main thread only)
+    std::atomic<bool> m_reopenHardware{false};  // same, for ReopenVideoDecoders
+    std::atomic<bool> m_reopenDecoders{false};  // the next seek reopens them first
+    void ReopenVideoDecoders();            // seek thread, pipeline parked
     std::atomic<bool> m_scrubbing{false};    // true during timeline drag (keyframe-only mode)
     bool m_seekThreadRunning = false;
 
@@ -277,13 +295,9 @@ private:
     FrameConverter m_frameConverter;
     Clock m_clock;
 
-    // Cache-population uses its own demuxer + decoder so populating the
-    // backward-step frame cache after a seek doesn't disturb the main
-    // decoder's state. With a single shared decoder, PopulateCacheAround-
-    // Current would seek the demuxer and flush the decoder, forcing the
-    // next Play() to re-seek and decode a full GOP of catchup. With a
-    // separate decoder, the main one stays warm at the seeked position
-    // and Play() can resume instantly.
+    // The step cache uses its own demuxer + decoder, so filling it doesn't
+    // disturb the main ones: they stay warm at the seeked position, and Play()
+    // can resume instantly instead of decoding from a keyframe again.
     Demuxer m_cacheDemuxer;
     VideoDecoder m_cacheDecoder;
     FrameConverter m_cacheConverter;
@@ -317,13 +331,6 @@ private:
 
     int64_t m_lastDisplayedPts = AV_NOPTS_VALUE;
 
-    // The file's last video frame, learned when a forward step at EOF probed
-    // for a next frame and found none. While m_eof holds and the displayed
-    // frame is this one, further forward steps return immediately — without
-    // this, every key-repeat press would re-pay the full probe (a pipeline
-    // tick + a sync decode), freezing the main thread for its duration.
-    int64_t m_eofConfirmedLastPts = AV_NOPTS_VALUE;
-
     // Pipeline park state. The DemuxThread/VideoDecodeThread/AudioDecodeThread
     // workers run continuously between Open() and Close(); pause is
     // implemented by parking them at the top of their loop instead of
@@ -344,12 +351,8 @@ private:
     // gets discarded. Without this, Pause would leak the packet across a
     // subsequent Seek.
     std::atomic<uint64_t> m_pipelineFlushGen{0};
-
-    // True when m_lastDisplayedPts was changed without a matching decoder
-    // reseek — i.e. backward-step cache hit. The next forward-direction
-    // operation (Play, StepFrame(+1)) re-seeks the decoder before producing
-    // frames. Cleared the moment a resync runs.
-    bool m_needsResync = false;
+    // Flush generation whose decoder was drained at EOF: no more frames will come.
+    std::atomic<uint64_t> m_drainedGen{UINT64_MAX};
 
     // Currently displayed frame — keeps the buffer TryGetVideoFrame handed to
     // the renderer alive until the next frame replaces it. Main thread only.
@@ -362,13 +365,14 @@ private:
     static constexpr double kNeverDrop = -1.0e300;
     std::atomic<double> m_dropFramesBeforeSec{kNeverDrop};
 
-    // Frame cache for instant stepping around the resting playhead
     FrameCache m_frameCache;
 
     // When true, the clock is held paused until the first frame from decode
     // threads arrives at or after m_resumeTime. Prevents fast-forward on Play.
     bool m_waitingForResumeFrame = false;
     double m_resumeTime = 0.0;
+    void StartClockAt(double sec);  // the end of that wait
+    int64_t m_resumePts = AV_NOPTS_VALUE;  // displayed frame: don't go back before it
 
     // Volume
     float m_volume = 1.0f;

@@ -14,6 +14,7 @@ extern "C" {
 #include <libavfilter/buffersink.h>
 }
 
+#include <cmath>
 #include <cstdint>
 #include <string>
 
@@ -26,13 +27,13 @@ inline std::string ErrorString(int errnum) {
     return buf;
 }
 
-// Timeline seconds to stream ticks. Deliberately the same truncating
-// expression as Player::SyncSeekAndDecode and Demuxer::Seek, so a mark
-// resolves to the same frame on export as on screen. Treat the result as a
-// lower bound ("first frame at or after"): a clock time is exactly
-// pts * av_q2d(tb) and dividing it back can land one tick low.
+// Timeline seconds to stream ticks. Seeks and exports both use this, so a mark
+// resolves to the same frame on export as on screen: the first one at or after
+// the result. Rounds, as a clock time is pts * av_q2d(tb) and dividing it back
+// can land just below the pts. Truncating would then give the frame before it
+// in files with one tick per frame.
 inline int64_t SecondsToPts(double sec, AVRational tb) {
-    return static_cast<int64_t>(sec / av_q2d(tb));
+    return std::llround(sec / av_q2d(tb));
 }
 
 } // namespace ff

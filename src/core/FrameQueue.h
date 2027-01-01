@@ -3,7 +3,6 @@
 #include "core/VideoFrame.h"
 #include "util/FFmpegUtils.h"
 #include "util/Profiler.h"
-#include <chrono>
 #include <mutex>
 #include <condition_variable>
 #include <queue>
@@ -31,7 +30,6 @@ public:
         if (m_abort || m_interrupt) return false;
 
         m_queue.push(std::move(frame));
-        m_condPop.notify_one();
         return true;
     }
 
@@ -63,7 +61,6 @@ public:
         std::lock_guard<std::mutex> lock(m_mutex);
         m_abort = true;
         m_condPush.notify_all();
-        m_condPop.notify_all();
     }
 
     void Reset() {
@@ -78,22 +75,11 @@ public:
         std::lock_guard<std::mutex> lock(m_mutex);
         m_interrupt = true;
         m_condPush.notify_all();
-        m_condPop.notify_all();
     }
 
     void ClearInterrupt() {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_interrupt = false;
-    }
-
-    // Wait until queue has at least one frame, an abort/interrupt occurs,
-    // or `timeoutMs` elapses. Used by StepFrame to tick the pipeline once.
-    // Returns true if a frame is now available.
-    bool WaitForOne(int timeoutMs) {
-        std::unique_lock<std::mutex> lock(m_mutex);
-        return m_condPop.wait_for(lock, std::chrono::milliseconds(timeoutMs),
-            [&] { return !m_queue.empty() || m_abort || m_interrupt; })
-            && !m_queue.empty();
     }
 
     int Size() {
@@ -105,7 +91,6 @@ private:
     std::queue<VideoFramePtr> m_queue;
     std::mutex m_mutex;
     std::condition_variable m_condPush;
-    std::condition_variable m_condPop;
     int m_maxSize;
     bool m_abort = false;
     bool m_interrupt = false;

@@ -2,89 +2,112 @@
 
 #include "core/VideoFrame.h"
 #include "util/FFmpegUtils.h"
+
 #include <algorithm>
+#include <cstdlib>
 #include <mutex>
 #include <vector>
 
-// One contiguous window of display-ready frames around the resting playhead,
-// ordered by pts. Player::MaintainCacheWindow keeps it spanning a few GOPs
-// (grow toward the stepping direction, trim the far side) on the seek thread
-// while the main thread steps through it — hence the internal mutex. Entries
-// share ownership of the pixels (see VideoFrame), so Put is a
-// refcount bump rather than a copy. Frames without a pts are not cached.
+// The frames around the resting playhead that stepping reads from: always one run
+// of consecutive frames in display order, so the entry next to a frame is the next
+// one in the file. Player::MaintainCache fills it on the seek thread while the main
+// thread steps through it, hence the mutex. Entries share ownership of the pixels.
 class FrameCache {
 public:
-    // Store a frame (sorted insert; an existing entry with the same pts is
-    // replaced).
-    void Put(VideoFramePtr frame) {
-        if (!frame || frame->pts == AV_NOPTS_VALUE) return;
+    enum class Result {
+        Found,
+        NotCached,  // not there yet
+        FileEdge,   // there is none: the file starts or ends here
+    };
+
+    // Replace everything. `frames` are consecutive.
+    void Reset(std::vector<VideoFramePtr> frames) {
         std::lock_guard<std::mutex> lock(m_mutex);
-        auto it = LowerBound(frame->pts);
-        if (it != m_frames.end() && (*it)->pts == frame->pts)
-            *it = std::move(frame);
-        else
-            m_frames.insert(it, std::move(frame));
+        m_frames = std::move(frames);
+        m_atFileStart = m_atFileEnd = false;
+    }
+    void Clear() { Reset({}); }
+
+    // Add the frames right before `start`, or right after `end`. Returns false if
+    // that's no longer where the run starts or ends.
+    bool Prepend(int64_t start, std::vector<VideoFramePtr> frames) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_frames.empty() || m_frames.front()->pts != start) return false;
+        m_frames.insert(m_frames.begin(), std::make_move_iterator(frames.begin()),
+                        std::make_move_iterator(frames.end()));
+        return true;
+    }
+    bool Append(int64_t end, VideoFramePtr frame) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_frames.empty() || m_frames.back()->pts != end) return false;
+        m_frames.push_back(std::move(frame));
+        return true;
     }
 
-    // Find the frame with the largest PTS that is < the given PTS.
-    VideoFramePtr FindBefore(int64_t pts) const {
+    // Note that the run reaches the file's first / last frame.
+    void SetAtFileStart(int64_t start) {
         std::lock_guard<std::mutex> lock(m_mutex);
-        auto it = LowerBound(pts);
-        if (it == m_frames.begin()) return nullptr;
-        return *std::prev(it);
+        if (!m_frames.empty() && m_frames.front()->pts == start) m_atFileStart = true;
+    }
+    void SetAtFileEnd(int64_t end) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_frames.empty() && m_frames.back()->pts == end) m_atFileEnd = true;
     }
 
-    // Find the frame closest to the given PTS.
-    VideoFramePtr FindNearest(int64_t targetPts) const {
+    // Get the frame before (direction < 0) or after the one at `pts`. Decoders can
+    // disagree slightly on a guessed pts, so frames within `tolerance` of it count
+    // as the same one.
+    Result Neighbor(int64_t pts, int direction, int64_t tolerance, VideoFramePtr& out) const {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (m_frames.empty()) return nullptr;
-        auto it = LowerBound(targetPts);
-        if (it == m_frames.end()) return m_frames.back();
-        if (it == m_frames.begin()) return m_frames.front();
-        auto prev = std::prev(it);
-        return (targetPts - (*prev)->pts <= (*it)->pts - targetPts) ? *prev : *it;
+        const int i = IndexOf(pts, tolerance);
+        if (i < 0) return Result::NotCached;
+        const int next = direction < 0 ? i - 1 : i + 1;
+        if (next < 0) return m_atFileStart ? Result::FileEdge : Result::NotCached;
+        if (next >= static_cast<int>(m_frames.size()))
+            return m_atFileEnd ? Result::FileEdge : Result::NotCached;
+        out = m_frames[next];
+        return Result::Found;
     }
 
-    // Find exact PTS match.
-    VideoFramePtr FindExact(int64_t pts) const {
+    // Drop what's further than this many frames from the one at `pts`, or
+    // everything if that isn't cached.
+    void Trim(int64_t pts, int64_t tolerance, int maxBefore, int maxAfter) {
         std::lock_guard<std::mutex> lock(m_mutex);
-        auto it = LowerBound(pts);
-        if (it != m_frames.end() && (*it)->pts == pts) return *it;
-        return nullptr;
+        const int i = IndexOf(pts, tolerance);
+        if (i < 0) {
+            m_frames.clear();
+            m_atFileStart = m_atFileEnd = false;
+            return;
+        }
+        if (static_cast<int>(m_frames.size()) - 1 - i > maxAfter) {
+            m_frames.erase(m_frames.begin() + i + maxAfter + 1, m_frames.end());
+            m_atFileEnd = false;
+        }
+        if (i > maxBefore) {
+            m_frames.erase(m_frames.begin(), m_frames.begin() + (i - maxBefore));
+            m_atFileStart = false;
+        }
     }
 
-    void DiscardBefore(int64_t pts) {  // remove entries with pts < given
+    struct Window {
+        bool contains = false;  // whether the frame asked for is cached
+        int before = 0, after = 0;  // number of frames on either side of it
+        int64_t start = AV_NOPTS_VALUE, end = AV_NOPTS_VALUE;
+        bool atFileStart = false, atFileEnd = false;
+    };
+    Window GetWindow(int64_t pts, int64_t tolerance) const {
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_frames.erase(m_frames.begin(), LowerBound(pts));
-    }
-
-    void DiscardAfter(int64_t pts) {   // remove entries with pts > given
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_frames.erase(LowerBound(pts + 1), m_frames.end());
-    }
-
-    void Clear() {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_frames.clear();
-    }
-
-    int64_t StartPts() const {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        return m_frames.empty() ? AV_NOPTS_VALUE : m_frames.front()->pts;
-    }
-
-    int64_t EndPts() const {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        return m_frames.empty() ? AV_NOPTS_VALUE : m_frames.back()->pts;
-    }
-
-    // PTS of every cached keyframe, ascending. Small (a handful of GOPs).
-    std::vector<int64_t> KeyframePts() const {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        std::vector<int64_t> kfs;
-        for (const auto& f : m_frames)
-            if (f->keyframe) kfs.push_back(f->pts);
-        return kfs;
+        Window w;
+        const int i = IndexOf(pts, tolerance);
+        if (i < 0) return w;
+        w.contains = true;
+        w.before = i;
+        w.after = static_cast<int>(m_frames.size()) - 1 - i;
+        w.start = m_frames.front()->pts;
+        w.end = m_frames.back()->pts;
+        w.atFileStart = m_atFileStart;
+        w.atFileEnd = m_atFileEnd;
+        return w;
     }
 
     int Count() const {
@@ -93,16 +116,20 @@ public:
     }
 
 private:
-    // First entry with pts >= the given pts. Callers hold m_mutex.
-    std::vector<VideoFramePtr>::const_iterator LowerBound(int64_t pts) const {
-        return std::lower_bound(m_frames.begin(), m_frames.end(), pts,
+    // Index of the frame closest to `pts`, or -1 if none is within `tolerance`.
+    // Callers hold m_mutex.
+    int IndexOf(int64_t pts, int64_t tolerance) const {
+        auto it = std::lower_bound(m_frames.begin(), m_frames.end(), pts,
             [](const VideoFramePtr& f, int64_t p) { return f->pts < p; });
-    }
-    std::vector<VideoFramePtr>::iterator LowerBound(int64_t pts) {
-        return std::lower_bound(m_frames.begin(), m_frames.end(), pts,
-            [](const VideoFramePtr& f, int64_t p) { return f->pts < p; });
+        if (it != m_frames.begin() &&
+            (it == m_frames.end() || pts - (*std::prev(it))->pts < (*it)->pts - pts))
+            --it;
+        if (it == m_frames.end() || std::abs((*it)->pts - pts) > tolerance) return -1;
+        return static_cast<int>(it - m_frames.begin());
     }
 
     mutable std::mutex m_mutex;
     std::vector<VideoFramePtr> m_frames;
+    bool m_atFileStart = false;
+    bool m_atFileEnd = false;
 };

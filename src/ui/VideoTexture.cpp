@@ -1,8 +1,22 @@
 #include "ui/VideoTexture.h"
+#include "core/HWDecode.h"
 #include "util/Log.h"
 #include "util/Profiler.h"
 
+#include <SDL3/SDL_properties.h>
+
 #include <cstring>
+
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+extern "C" {
+#include <libavutil/hwcontext_d3d12va.h>
+}
+#endif
+#ifdef __APPLE__
+#include <CoreVideo/CoreVideo.h>
+#endif
 
 // D3D12 needs 256-byte row pitch and 512-byte offsets; SDL copies misaligned
 // uploads through a temporary buffer, so lay the staging data out that way.
@@ -60,14 +74,142 @@ bool VideoTexture::EnsurePlane(SDL_GPUDevice* device, Plane& plane, SDL_GPUTextu
     return true;
 }
 
+bool VideoTexture::Import(SDL_GPUDevice* device, const VideoFrame& frame) {
+#if defined(_WIN32) || defined(__APPLE__)
+    PROFILE_SCOPE();
+    // The property names come from our SDL patches, see vcpkg-overlays/sdl3.
+#ifdef _WIN32
+    constexpr const char* kTextureProperty = "SDL.gpu.texture.create.d3d12.texture";
+    constexpr const char* kPlaneProperty = "SDL.gpu.texture.create.d3d12.plane";
+    ID3D12Resource* native = reinterpret_cast<AVD3D12VAFrame*>(frame.yuvFrame->data[0])->texture;
+#else
+    constexpr const char* kTextureProperty = "SDL.gpu.texture.create.metal.iosurface";
+    constexpr const char* kPlaneProperty = "SDL.gpu.texture.create.metal.plane";
+    IOSurfaceRef native =
+        CVPixelBufferGetIOSurface(reinterpret_cast<CVPixelBufferRef>(frame.yuvFrame->data[3]));
+#endif
+    const int texW = frame.yuvFrame->width;
+    const int texH = frame.yuvFrame->height;
+    const bool wide = (frame.yuv.bytesPerSample == 2);
+    SDL_GPUTexture* textures[2] = {};
+    for (int i = 0; i < 2; i++) {
+        SDL_GPUTextureCreateInfo texInfo = {};
+        texInfo.type = SDL_GPU_TEXTURETYPE_2D;
+        texInfo.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        texInfo.layer_count_or_depth = 1;
+        texInfo.num_levels = 1;
+        if (i == 0) {
+            texInfo.format = wide ? SDL_GPU_TEXTUREFORMAT_R16_UNORM : SDL_GPU_TEXTUREFORMAT_R8_UNORM;
+            texInfo.width = static_cast<Uint32>(texW);
+            texInfo.height = static_cast<Uint32>(texH);
+        } else {
+            texInfo.format = wide ? SDL_GPU_TEXTUREFORMAT_R16G16_UNORM
+                                  : SDL_GPU_TEXTUREFORMAT_R8G8_UNORM;
+            texInfo.width = static_cast<Uint32>(AV_CEIL_RSHIFT(texW, frame.yuv.log2ChromaW));
+            texInfo.height = static_cast<Uint32>(AV_CEIL_RSHIFT(texH, frame.yuv.log2ChromaH));
+        }
+        texInfo.props = SDL_CreateProperties();
+        SDL_SetPointerProperty(texInfo.props, kTextureProperty, native);
+        SDL_SetNumberProperty(texInfo.props, kPlaneProperty, i);
+        textures[i] = SDL_CreateGPUTexture(device, &texInfo);
+        SDL_DestroyProperties(texInfo.props);
+    }
+    AVFrame* ref = (textures[0] && textures[1]) ? av_frame_clone(frame.yuvFrame) : nullptr;
+    if (!ref) {
+        LOG_WARN("VideoTexture: can't use the decoder's texture: %s", SDL_GetError());
+        for (SDL_GPUTexture* t : textures)
+            if (t) SDL_ReleaseGPUTexture(device, t);
+        return false;
+    }
+    for (Plane& p : m_planes) {
+        if (p.texture) SDL_ReleaseGPUTexture(device, p.texture);
+        p = {};
+    }
+    // No format or size, so EnsurePlane never takes these for its own.
+    m_planes[0].texture = textures[0];
+    m_planes[1].texture = textures[1];
+    m_imported = ref;
+    SetSource(frame, 2);
+    m_source.textureWidth = texW;
+    m_source.textureHeight = texH;
+    m_source.left = static_cast<int>(frame.yuvFrame->crop_left);
+    m_source.top = static_cast<int>(frame.yuvFrame->crop_top);
+    return true;
+#else
+    (void)device;
+    (void)frame;
+    return false;
+#endif
+}
+
+void VideoTexture::RetireImported(SDL_GPUDevice* device, bool wait) {
+    if (m_imported) {
+        // Command buffers run in order, so the fence of an empty one follows
+        // everything that samples the frame.
+        SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device);
+        SDL_GPUFence* fence = cmd ? SDL_SubmitGPUCommandBufferAndAcquireFence(cmd) : nullptr;
+        if (!fence) SDL_WaitForGPUIdle(device);
+        m_retired.push_back({m_imported, fence});
+        m_imported = nullptr;
+        for (Plane& p : m_planes) {
+            if (p.texture) SDL_ReleaseGPUTexture(device, p.texture);  // deferred-safe
+            p = {};
+        }
+    }
+    size_t kept = 0;
+    for (Retired& r : m_retired) {
+        if (r.fence && wait) SDL_WaitForGPUFences(device, true, &r.fence, 1);
+        if (r.fence && !wait && !SDL_QueryGPUFence(device, r.fence)) {
+            m_retired[kept++] = r;
+            continue;
+        }
+        if (r.fence) SDL_ReleaseGPUFence(device, r.fence);
+        av_frame_free(&r.frame);
+    }
+    m_retired.resize(kept);
+}
+
+void VideoTexture::SetSource(const VideoFrame& frame, int planes) {
+    for (int i = 0; i < planes; i++)
+        m_source.planes[i] = m_planes[i].texture;
+    m_source.width = m_source.textureWidth = frame.width;
+    m_source.height = m_source.textureHeight = frame.height;
+    m_source.isYUV = frame.IsYUV();
+    m_source.yuv = frame.yuv;
+    m_source.peakNits = (frame.peakNits > 0.0f) ? frame.peakNits : VideoFrame::kDefaultPeakNits;
+}
+
 bool VideoTexture::Upload(SDL_GPUDevice* device, const VideoFrame& frame) {
     PROFILE_SCOPE();
     m_source = {};
+    RetireImported(device);
     if (frame.width <= 0 || frame.height <= 0) return false;
     if (frame.width > kMaxTextureSize || frame.height > kMaxTextureSize) {
         LOG_ERROR("VideoTexture: %dx%d frame is too large for the GPU", frame.width, frame.height);
         return false;
     }
+
+    const AVFrame* planes = frame.yuvFrame;
+    AVFrame* downloaded = nullptr;
+    if (planes && planes->hw_frames_ctx) {
+        if (Import(device, frame))
+            return true;
+        // Shouldn't happen. Copy this one here, and have the player copy the next.
+        HWDecode::SetRenderDevice(nullptr);
+        downloaded = av_frame_alloc();
+        if (!downloaded || av_hwframe_transfer_data(downloaded, planes, 0) < 0) {
+            av_frame_free(&downloaded);
+            return false;
+        }
+        downloaded->crop_left = planes->crop_left;
+        downloaded->crop_top = planes->crop_top;
+        av_frame_apply_cropping(downloaded, AV_FRAME_CROP_UNALIGNED);
+        planes = downloaded;
+    }
+    struct FreeOnReturn {
+        AVFrame*& frame;
+        ~FreeOnReturn() { av_frame_free(&frame); }
+    } freeOnReturn{downloaded};
 
     struct PlaneCopy {
         const uint8_t* src;
@@ -93,8 +235,8 @@ bool VideoTexture::Upload(SDL_GPUDevice* device, const VideoFrame& frame) {
         for (int i = 0; i < count; i++) {
             PlaneCopy& c = copies[i];
             const bool interleaved = (i == 1 && yuv.planes == 2);
-            c.src = frame.yuvFrame->data[i];
-            c.srcPitch = frame.yuvFrame->linesize[i];
+            c.src = planes->data[i];
+            c.srcPitch = planes->linesize[i];
             c.format = interleaved ? two : one;
             c.width = (i == 0) ? frame.width : chromaW;
             c.height = (i == 0) ? frame.height : chromaH;
@@ -180,17 +322,12 @@ bool VideoTexture::Upload(SDL_GPUDevice* device, const VideoFrame& frame) {
         return false;
     }
 
-    for (int i = 0; i < count; i++)
-        m_source.planes[i] = m_planes[i].texture;
-    m_source.width = frame.width;
-    m_source.height = frame.height;
-    m_source.isYUV = frame.IsYUV();
-    m_source.yuv = frame.yuv;
-    m_source.peakNits = (frame.peakNits > 0.0f) ? frame.peakNits : VideoFrame::kDefaultPeakNits;
+    SetSource(frame, count);
     return true;
 }
 
 void VideoTexture::Release(SDL_GPUDevice* device) {
+    RetireImported(device, /*wait=*/true);
     for (Plane& p : m_planes) {
         if (p.texture) SDL_ReleaseGPUTexture(device, p.texture);  // deferred-safe
         p = {};

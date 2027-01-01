@@ -1,4 +1,5 @@
 #include "core/Player.h"
+#include "core/HWDecode.h"
 #include "util/Log.h"
 #include "util/Profiler.h"
 
@@ -77,7 +78,9 @@ bool Player::Open(const std::string& path) {
     if (!m_demuxer.Open(path))
         return false;
 
-    if (!m_videoDecoder.Open(m_demuxer.GetVideoCodecParams()))
+    m_useHardware = HWDecode::ShouldUse(m_demuxer.GetVideoCodecParams());
+    m_reopenDecoders = false;
+    if (!m_videoDecoder.Open(m_demuxer.GetVideoCodecParams(), /*quiet=*/false, m_useHardware))
         return false;
 
     // Go by the stream's color tags until the first frame lands with its own.
@@ -172,11 +175,11 @@ bool Player::Open(const std::string& path) {
         }
     }
 
-    // Independent demuxer + decoder for backward-step cache population.
-    // Failure here is non-fatal — caching just falls back to no-op and
-    // backward stepping does a full re-seek per step like before.
+    // Independent demuxer + decoder for the step cache. Failure here is
+    // non-fatal, but there's no frame stepping without them.
     if (!m_cacheDemuxer.Open(path, "frame cache") ||
-        !m_cacheDecoder.Open(m_cacheDemuxer.GetVideoCodecParams(), /*quiet=*/true)) {
+        !m_cacheDecoder.Open(m_cacheDemuxer.GetVideoCodecParams(), /*quiet=*/true, m_useHardware)) {
+        LOG_ERROR("Failed to open the file for frame stepping");
         m_cacheDecoder.Close();
         m_cacheDemuxer.Close();
     }
@@ -261,7 +264,11 @@ void Player::Close() {
     PROFILE_SCOPE();
     // Stop seek thread first (it may park/unpark the pipeline).
     if (m_seekThreadRunning) {
-        m_stopSeekThread = true;
+        {
+            // Under the lock, or the thread could miss the wake-up and never exit.
+            std::lock_guard<std::mutex> lock(m_seekMutex);
+            m_stopSeekThread = true;
+        }
         m_seekCv.notify_one();
         if (m_seekThread.joinable()) m_seekThread.join();
         m_seekThreadRunning = false;
@@ -297,14 +304,15 @@ void Player::Close() {
     m_playing = false;
     m_eof = false;
     m_lastDisplayedPts = AV_NOPTS_VALUE;
-    m_eofConfirmedLastPts = AV_NOPTS_VALUE;
     ClearStagedFrame();
     m_displayedFrame.reset();
     m_dropFramesBeforeSec.store(kNeverDrop, std::memory_order_relaxed);
-    m_cacheWindowCenter.store(AV_NOPTS_VALUE, std::memory_order_relaxed);
+    m_cacheCenter.store(AV_NOPTS_VALUE, std::memory_order_relaxed);
     m_cacheRequest = false;  // seek thread already joined above
-    m_cacheBofKf = AV_NOPTS_VALUE;
-    m_cacheEofSeen = false;
+    m_cacheDecoderPts = AV_NOPTS_VALUE;
+    m_cacheNeedsAll = false;
+    m_pendingStep = 0;
+    m_decoderSyncPts = AV_NOPTS_VALUE;
     m_audioHold = false;
     {
         std::lock_guard<std::mutex> lock(m_framePoolMutex);
@@ -319,6 +327,7 @@ void Player::Play() {
     PROFILE_SCOPE();
     if (!m_hasMedia) return;
     WaitForSeek();
+    m_pendingStep = 0;
 
     // m_eof gets set whenever any read loop hits EOF — including when the
     // user seeks/steps near (but not at) the end of the file, where the
@@ -349,20 +358,19 @@ void Player::Play() {
     // Audio played well past the resume point: that content is gone and the
     // packet queue only continues from the end of the buffered audio, so
     // re-seek. TryGetVideoFrame absorbs smaller leads.
-    if (m_hasAudio && !restarted &&
-        m_audioOutput.GetPlaybackPosition() - resumeTime > 0.100)
-        m_needsResync = true;
+    const bool audioAhead =
+        m_hasAudio && m_audioOutput.GetPlaybackPosition() - resumeTime > 0.100;
 
-    // If the last operation left the decoder out of sync with what's
-    // displayed (backward-step cache hit), re-seek now so the threads
-    // produce frames matching m_lastDisplayedPts forward.
-    if (m_needsResync) {
+    // Stepping leaves the main decoder where it was. It can catch up with a few
+    // frames forward, but further than that, or back, it has to seek.
+    constexpr double kMaxCatchUpSec = 0.5;
+    const double tb = av_q2d(m_demuxer.GetVideoTimeBase());
+    const double stepped =
+        (static_cast<double>(m_lastDisplayedPts) - static_cast<double>(m_decoderSyncPts)) * tb;
+    if (!restarted && (audioAhead || stepped < 0.0 || stepped > kMaxCatchUpSec)) {
         ParkPipeline();  // idempotent if already parked
         FlushPipelineState();
-        AVRational tb = m_demuxer.GetVideoTimeBase();
-        double seekSec = (m_lastDisplayedPts + 0.5) * av_q2d(tb);
-        SyncSeekAndDecode(seekSec, /*clearCache=*/false);
-        m_needsResync = false;
+        SyncSeekAndDecode(static_cast<double>(m_lastDisplayedPts) * tb);
     }
 
     if (m_hasAudio) {
@@ -400,6 +408,7 @@ void Player::Play() {
     m_clock.SetTime(resumeTime);
     m_waitingForResumeFrame = true;
     m_resumeTime = resumeTime;
+    m_resumePts = restarted ? AV_NOPTS_VALUE : m_lastDisplayedPts;
     // Frames before the resume point get dropped on arrival — let the
     // convert stage skip them (mirrors the resume gate in TryGetVideoFrame,
     // which keeps frames >= resumeTime - frameDur).
@@ -419,7 +428,7 @@ void Player::Play() {
 
 void Player::Pause(bool populateCache) {
     PROFILE_SCOPE();
-    m_playing = false;
+    const bool wasPlaying = m_playing.exchange(false);
     m_dropFramesBeforeSec.store(kNeverDrop, std::memory_order_relaxed);
     m_audioHold = false;      // device gets paused below anyway
     m_wantsToPlay = false;
@@ -441,9 +450,12 @@ void Player::Pause(bool populateCache) {
 
     SetTransportSection("Paused");
 
-    // Build the step cache window around the pause point on the seek thread.
+    // Otherwise stepping may have moved away from where the decoder is.
+    if (wasPlaying) m_decoderSyncPts = m_lastDisplayedPts;
+
+    // Fill the step cache around the pause point on the seek thread.
     if (populateCache)
-        PostCacheWindowRequest(m_lastDisplayedPts);
+        PostCacheRequest(m_lastDisplayedPts);
 }
 
 void Player::TogglePlayPause() {
@@ -463,6 +475,8 @@ void Player::SeekTo(double seconds, bool resumeAfter) {
     // Track intent: if we were playing (or already want to play), remember it.
     if (!atEnd && (m_playing.load(std::memory_order_relaxed) || resumeAfter))
         m_wantsToPlay = true;
+
+    m_pendingStep = 0;
 
     // Signal that we want to stop playing (the seek thread handles
     // actually stopping/starting threads to avoid races).
@@ -513,7 +527,7 @@ void Player::SeekThread() {
         }
 
         if (populateOnly) {
-            // Cache-window maintenance. Deliberately does NOT set m_seekBusy:
+            // Step cache maintenance. Deliberately does NOT set m_seekBusy:
             // stepping must not block on it (the cache is mutexed, and this
             // only touches the dedicated cache demuxer/decoder). A new center
             // posted mid-run just continues the loop; supersession aborts.
@@ -524,8 +538,7 @@ void Player::SeekThread() {
                 return m_seekRequest >= 0.0;
             };
             while (!abort() &&
-                   MaintainCacheWindow(m_cacheWindowCenter.load(std::memory_order_relaxed),
-                                       abort)) {
+                   MaintainCache(m_cacheCenter.load(std::memory_order_relaxed), abort)) {
             }
             continue;
         }
@@ -544,8 +557,8 @@ void Player::SeekThread() {
         }
 
         // Park pipeline so we own the demuxer + decoder. SyncSeekAndDecode
-        // does its own flush (and bumps m_pipelineFlushGen) — we don't
-        // pre-flush here so the REUSE fast-path below can preserve state.
+        // does its own flush (and bumps m_pipelineFlushGen), and not every seek
+        // gets there.
         ParkPipeline();
 
         // m_wantsToPlay carries "was playing" or "resume-after" intent from
@@ -559,7 +572,7 @@ void Player::SeekThread() {
             double delta = target - currentSec;
             double frameDur = GetFrameDuration();
             // Just under a frame: a whole one back is the previous frame.
-            if (!wasPlayingOrResume && delta > -0.99 * frameDur && delta <= 0.0) {
+            if (!m_reopenDecoders && !wasPlayingOrResume && delta > -0.99 * frameDur && delta <= 0.0) {
                 goto seekDone;
             }
         }
@@ -573,8 +586,12 @@ void Player::SeekThread() {
             }
         }
 
+        // Keeping it for seeks that land in it isn't worth it: in some files holding a
+        // seek key then showed only half as many frames.
+        m_frameCache.Clear();
+        if (m_reopenDecoders.exchange(false))
+            ReopenVideoDecoders();
         SyncSeekAndDecode(target);
-        m_needsResync = false;
 
     seekDone:
         // Check if a newer seek request arrived while we were decoding
@@ -588,16 +605,39 @@ void Player::SeekThread() {
 
         bool shouldResume = m_wantsToPlay.load(std::memory_order_relaxed);
 
-        // Queue cache-window maintenance for stepping around the landing
-        // point (skip during scrubbing — every drag move would repost it).
+        // Fill the step cache around the landing point (skip during scrubbing —
+        // every drag move would repost it).
         if (!shouldResume && !scrubbing)
-            PostCacheWindowRequest(m_lastDisplayedPts);
+            PostCacheRequest(m_lastDisplayedPts);
 
         // Pipeline stays parked. PollSeekComplete on main thread will call
         // Play() if shouldResume — Play unparks. Otherwise we stay paused.
         m_seekShouldResume = shouldResume;
         m_seekDone = true;
         m_seekBusy = false;
+    }
+}
+
+void Player::UpdateHardwareDecoding() {
+    if (!m_hasMedia) return;
+    const bool hardware = HWDecode::ShouldUse(m_demuxer.GetVideoCodecParams());
+    if (hardware == m_useHardware) return;
+    m_useHardware = hardware;
+    m_reopenHardware = hardware;
+    m_reopenDecoders = true;
+    SeekTo(GetSeekTargetTime());  // resumes if it was playing
+}
+
+void Player::ReopenVideoDecoders() {
+    PROFILE_SCOPE();
+    const bool hardware = m_reopenHardware;
+    m_cacheDecoderPts = AV_NOPTS_VALUE;
+    if (!m_videoDecoder.Open(m_demuxer.GetVideoCodecParams(), /*quiet=*/false, hardware))
+        LOG_ERROR("Failed to reopen the video decoder");
+    if (m_cacheDemuxer.GetVideoStreamIndex() >= 0 &&
+        !m_cacheDecoder.Open(m_cacheDemuxer.GetVideoCodecParams(), /*quiet=*/true, hardware)) {
+        m_cacheDecoder.Close();
+        m_cacheDemuxer.Close();
     }
 }
 
@@ -709,168 +749,30 @@ void Player::StepFrame(int direction) {
     WaitForSeek();
     m_pendingSeekTarget.store(-1.0, std::memory_order_relaxed);
 
-    bool wasPlaying = m_playing.load(std::memory_order_relaxed);
-    if (wasPlaying) Pause(/*populateCache=*/false);  // stepping manages the cache itself
-    // Pipeline is now parked (Pause does that, or it was already parked).
-
-    if (direction > 0) {
-        AVRational tb = m_demuxer.GetVideoTimeBase();
-        int64_t frameTicks = static_cast<int64_t>(GetFrameDuration() / av_q2d(tb));
-        int64_t halfFrame = frameTicks / 2;
-
-        // Already probed past this frame and found nothing (see
-        // m_eofConfirmedLastPts) — nothing to do, instantly.
-        if (m_eof.load(std::memory_order_relaxed) &&
-            m_lastDisplayedPts != AV_NOPTS_VALUE &&
-            m_lastDisplayedPts == m_eofConfirmedLastPts)
-            return;
-
-        // Forward: check if next frame is already in cache.
-        if (m_lastDisplayedPts != AV_NOPTS_VALUE) {
-            int64_t nextPts = m_lastDisplayedPts + frameTicks;
-            VideoFramePtr cached = m_frameCache.FindNearest(nextPts);
-            if (cached && cached->pts > m_lastDisplayedPts &&
-                std::abs(cached->pts - nextPts) <= halfFrame) {
-                double frameSec = static_cast<double>(cached->pts) * av_q2d(tb);
-                m_clock.SetTime(frameSec);
-                m_lastDisplayedPts = cached->pts;
-                StageFrame(std::move(cached), /*putInCache=*/false);
-                PostCacheWindowRequest(m_lastDisplayedPts);
-                return;
-            }
-        }
-
-        // The prefetched queue is only usable when its head is the immediate
-        // next frame. During playback the convert stage may skip late frames,
-        // so after a pause the queue (and the decoder behind it) can sit
-        // ahead of the displayed frame — a gapped or stale head needs the
-        // same decoder resync as a deferred backward-step cache hit.
-        auto queueHeadGapped = [&]() -> bool {
-            if (m_lastDisplayedPts == AV_NOPTS_VALUE) return false;
-            int64_t headPts = m_videoFrameQueue.PeekPts();
-            if (headPts == AV_NOPTS_VALUE) return false;
-            return headPts <= m_lastDisplayedPts ||
-                   headPts > m_lastDisplayedPts + frameTicks + halfFrame;
-        };
-        // Re-align the decoder with the displayed frame. SyncSeekAndDecode
-        // stages the current frame; we want the NEXT one — clear it and let
-        // the tick path below produce it.
-        auto resyncToDisplayed = [&]() {
-            FlushPipelineState();
-            SyncSeekAndDecode((m_lastDisplayedPts + 0.5) * av_q2d(tb),
-                              /*clearCache=*/false);
-            m_needsResync = false;
-            ClearStagedFrame();
-        };
-
-        if (m_needsResync || queueHeadGapped())
-            resyncToDisplayed();
-
-        auto stageFromQueue = [&]() -> bool {
-            VideoFramePtr f = m_videoFrameQueue.TryPop();
-            if (!f) return false;
-            m_clock.SetTime(static_cast<double>(f->pts) * av_q2d(tb));
-            m_lastDisplayedPts = f->pts;
-            StageFrame(std::move(f), /*putInCache=*/true);
-            PostCacheWindowRequest(m_lastDisplayedPts);
-            return true;
-        };
-        if (stageFromQueue()) return;
-
-        // Frame queue empty. Tick the pipeline once: unpark briefly so the
-        // workers can produce the next frame, then re-park. If what arrives
-        // is gapped (the decoder was ahead and the queue happened to be
-        // drained), resync and tick once more. At EOF the workers have no
-        // decode to do (at most the EOF drain hands over already-decoded
-        // frames), so don't hold the main thread on the full timeout.
-        bool eof = m_eof.load(std::memory_order_relaxed);
-        if (TickPipelineOneFrame(eof ? 100 : 500) && queueHeadGapped()) {
-            resyncToDisplayed();
-            TickPipelineOneFrame(500);
-        }
-        if (stageFromQueue()) return;
-
-        // The pipeline produced nothing. At EOF that leaves two cases: the
-        // decoder's buffered tail frames were discarded by an earlier partial
-        // EOF drain (stepping into the file's end goes permanently blind one
-        // frame early without this), or the displayed frame really is the
-        // file's last. A sync decode aimed just past the displayed frame
-        // settles it — it lands on the next frame when one exists, and
-        // re-lands on the current frame at the true end.
-        if (m_eof.load(std::memory_order_relaxed) &&
-            m_lastDisplayedPts != AV_NOPTS_VALUE) {
-            int64_t prevLast = m_lastDisplayedPts;
-            double prevClock = m_clock.GetTime();
-            FlushPipelineState();
-            // Half a tick extra: the target is truncated back to ticks, and a
-            // rounding error must not turn it into the current frame.
-            SyncSeekAndDecode((prevLast + 1.5) * av_q2d(tb), /*clearCache=*/false);
-            m_needsResync = false;
-            if (m_lastDisplayedPts == prevLast) {
-                // Confirmed at the last frame. Keep the clock where it was —
-                // a seek/playback that ended here parked it at the duration,
-                // and Play()'s restart-from-beginning check relies on that.
-                m_clock.SetTime(prevClock);
-                m_eofConfirmedLastPts = prevLast;
-            } else {
-                PostCacheWindowRequest(m_lastDisplayedPts);
-            }
-        }
-    } else {
-        // Backward: check frame cache first (instant). Accept only the
-        // immediate previous frame — FindBefore returns the nearest earlier
-        // cached entry, which can be a stale frame from a much older
-        // position (e.g. a previous seek landing) once the contiguous run
-        // around the rest point is exhausted; that must fall through to the
-        // decode path below instead of teleporting.
-        bool cacheHit = false;
-        if (m_lastDisplayedPts != AV_NOPTS_VALUE) {
-            AVRational tb = m_demuxer.GetVideoTimeBase();
-            int64_t frameTicks = static_cast<int64_t>(GetFrameDuration() / av_q2d(tb));
-            VideoFramePtr cached = m_frameCache.FindBefore(m_lastDisplayedPts);
-            if (cached &&
-                std::abs(cached->pts - (m_lastDisplayedPts - frameTicks)) <= frameTicks / 2) {
-                PROFILE_MARK("StepBack cache hit");
-                double frameSec = static_cast<double>(cached->pts) * av_q2d(tb);
-                m_clock.SetTime(frameSec);
-                m_lastDisplayedPts = cached->pts;
-                StageFrame(std::move(cached), /*putInCache=*/false);
-                cacheHit = true;
-            }
-        }
-
-        if (cacheHit) {
-            // Decoder is now at the wrong position relative to
-            // m_lastDisplayedPts, but we've shown the cached frame and
-            // we're paused — there's no need to fix the decoder NOW.
-            // Defer the reseek until the next forward-direction operation
-            // (Play or StepFrame(+1)). Without this, every backward step
-            // would cost a full GOP catchup decode (hundreds of ms on a
-            // 4-second GOP), defeating the cache entirely.
-            m_needsResync = true;
-            PostCacheWindowRequest(m_lastDisplayedPts);
-            return;
-        }
-
-        // Cache miss — seek back and decode the frame immediately before
-        // the current one.
-        PROFILE_MARK("StepBack cache miss");
-        FlushPipelineState();
-        double frameDur = GetFrameDuration();
-        double targetSec = m_clock.GetTime() - frameDur;
-        if (targetSec < 0.0) targetSec = 0.0;
-        int64_t maxPts = m_lastDisplayedPts;
-        SyncSeekAndDecodeBefore(targetSec, maxPts);
-        // SyncSeekAndDecodeBefore decodes several frames past maxPts (its
-        // B-frame reorder margin), so the decoder no longer matches
-        // m_lastDisplayedPts — even on failure (already at the first frame,
-        // where nothing earlier exists but the attempt still flushed and
-        // advanced the pipeline). Defer a reseek to the next forward
-        // operation, same as the cache-hit path above; without this the
-        // next StepFrame(+1) pops a frame ~reorder-depth ahead.
-        m_needsResync = true;
-        PostCacheWindowRequest(m_lastDisplayedPts);
+    // While playing, the first step only pauses. That gives the cache time to fill.
+    if (m_playing.load(std::memory_order_relaxed)) {
+        Pause();
+        return;
     }
+
+    m_pendingStep = StepFromCache(direction) ? 0 : direction;
+    if (m_pendingStep)
+        PostCacheRequest(m_lastDisplayedPts);
+}
+
+bool Player::StepFromCache(int direction) {
+    VideoFramePtr frame;
+    switch (m_frameCache.Neighbor(m_lastDisplayedPts, direction, CachePtsTolerance(), frame)) {
+        case FrameCache::Result::NotCached: return false;
+        case FrameCache::Result::FileEdge:  return true;
+        case FrameCache::Result::Found:     break;
+    }
+    const double tb = av_q2d(m_demuxer.GetVideoTimeBase());
+    m_lastDisplayedPts = frame->pts;
+    m_clock.SetTime(static_cast<double>(frame->pts) * tb);
+    StageFrame(std::move(frame));
+    PostCacheRequest(m_lastDisplayedPts);
+    return true;
 }
 
 double Player::GetFrameDuration() const {
@@ -892,15 +794,23 @@ VideoFramePtr Player::AcquirePooledFrame() {
     return m_framePool.back();
 }
 
-VideoFramePtr Player::PrepareFrame(FrameConverter& conv, AVFrame* frame) {
+VideoFramePtr Player::PrepareFrame(VideoDecoder& decoder, FrameConverter& conv, AVFrame* frame) {
     PROFILE_SCOPE();
+    const bool hardware = frame->hw_frames_ctx != nullptr;
+    // Frames the GPU decoded are best left there. Only without the GPU video pass, or
+    // if it can't sample them, they have to be copied.
+    const bool direct = hardware && m_yuvOutput && decoder.CanDrawDirectly(frame);
+    if (!(direct ? decoder.WaitDecoded(frame) : decoder.Download(frame)))
+        return nullptr;
     VideoFramePtr cf;
     if (m_yuvOutput) {
         // Not pooled: the planes belong to the decoder's own buffer pool, and
         // must go back to it as soon as the last user drops the frame.
         cf = std::make_shared<VideoFrame>();
-        if (!FrameConverter::WrapYUV(frame, m_streamColor, *cf))
+        if (!FrameConverter::WrapYUV(frame, m_streamColor, *cf)) {
+            if (direct) return nullptr;  // out of memory, as the format is fine
             cf.reset();
+        }
     }
     if (!cf) {
         cf = AcquirePooledFrame();
@@ -914,19 +824,15 @@ VideoFramePtr Player::PrepareFrame(FrameConverter& conv, AVFrame* frame) {
     else
         cf->peakNits = m_contentPeakNits.load(std::memory_order_relaxed);
     cf->pts = frame->pts;
-    cf->keyframe = (frame->flags & AV_FRAME_FLAG_KEY) != 0;
+    cf->hardware = hardware;
+    cf->fallbackReason = hardware ? nullptr : decoder.FallbackReason();
     return cf;
 }
 
-// Stage `frame` as the next frame TryGetVideoFrame hands to the renderer,
-// optionally inserting it into the backward-step cache (cache hits must not
-// re-Put). Returns false when `frame` is null (e.g. conversion failed).
-bool Player::StageFrame(VideoFramePtr frame, bool putInCache) {
-    if (!frame) return false;
-    if (putInCache) m_frameCache.Put(frame);
+// Stage `frame` as the next frame TryGetVideoFrame hands to the renderer.
+void Player::StageFrame(VideoFramePtr frame) {
     std::lock_guard<std::mutex> lock(m_stagedFrameMutex);
     m_stagedFrame = std::move(frame);
-    return true;
 }
 
 VideoFramePtr Player::TakeStagedFrame() {
@@ -944,6 +850,26 @@ const char* Player::GetVideoCodecName() const {
     if (!params) return "unknown";
     const AVCodecDescriptor* desc = avcodec_descriptor_get(params->codec_id);
     return desc ? desc->name : "unknown";
+}
+
+bool Player::IsHardwareDecoded() const {
+    return m_displayedFrame && m_displayedFrame->hardware;
+}
+
+const char* Player::GetDecodeReason() const {
+    if (!m_displayedFrame) return nullptr;
+    const char* whyNot = HWDecode::WhyNot(m_demuxer.GetVideoCodecParams());
+    if (!m_displayedFrame->hardware) {
+        if (whyNot) return whyNot;
+        if (m_displayedFrame->fallbackReason) return m_displayedFrame->fallbackReason;
+    }
+    // The mode just changed, and this frame is still from before.
+    if (m_displayedFrame->hardware == (whyNot != nullptr)) return "Switching...";
+
+    if (HWDecode::IsModeForced()) return "Turned on by -hwdecode on the command line.";
+    return HWDecode::GetMode() == HWDecode::Mode::On
+        ? "On is selected, and the GPU can decode this video."
+        : "Auto uses hardware decoding for this format, as that's usually faster.";
 }
 
 int64_t Player::GetBitRate() const {
@@ -1038,19 +964,18 @@ void Player::SetAudioTrack(int streamIndex) {
 
 // --- Synchronous decode (used when paused) ---
 
-bool Player::SyncSeekAndDecode(double targetSec, bool clearCache) {
+bool Player::SyncSeekAndDecode(double targetSec, bool skipUnneeded) {
     PROFILE_SCOPE();
 
     // Flush decoder state — we're seeking to a new position
     m_videoDecoder.Flush();
     if (m_hasAudio) m_audioDecoder.Flush();
 
-    // Flush queues and frame cache (stale frames from previous position)
+    // Flush queues (stale frames from previous position)
     m_videoPacketQueue.Flush();
     m_audioPacketQueue.Flush();
     m_decodedFrameQueue.Flush();
     m_videoFrameQueue.Flush();
-    if (clearCache) m_frameCache.Clear();
 
     // Clear the audio queue's interrupt flag so we can push audio packets
     // captured during the forward decode below. ParkPipeline left the queues
@@ -1075,13 +1000,15 @@ bool Player::SyncSeekAndDecode(double targetSec, bool clearCache) {
 
     // Decode forward until we reach the target PTS
     AVRational tb = m_demuxer.GetVideoTimeBase();
-    int64_t targetPts = static_cast<int64_t>(targetSec / av_q2d(tb));
+    int64_t targetPts = ff::SecondsToPts(targetSec, tb);
 
     AVPacket* pkt = av_packet_alloc();
     AVFrame* frame = av_frame_alloc();
     AVFrame* bestFrame = nullptr;
     int maxPackets = 5000;
     bool eofHit = false;
+    int64_t lastUnneededPts = AV_NOPTS_VALUE;
+    bool missingPts = false;
 
     while (maxPackets-- > 0) {
         int ret = m_demuxer.ReadPacket(pkt);
@@ -1122,7 +1049,16 @@ bool Player::SyncSeekAndDecode(double targetSec, bool clearCache) {
             continue;
         }
 
-        ret = m_videoDecoder.SendPacket(pkt);
+        // Missing timestamps (program streams) are guessed from the frames before,
+        // so there every frame is needed.
+        if (pkt->pts == AV_NOPTS_VALUE && skipUnneeded) {
+            missingPts = lastUnneededPts != AV_NOPTS_VALUE;
+            if (missingPts) break;
+            skipUnneeded = false;
+        }
+        const bool unneeded = skipUnneeded && pkt->pts < targetPts;
+        if (unneeded) lastUnneededPts = std::max(lastUnneededPts, pkt->pts);
+        ret = m_videoDecoder.SendPacket(pkt, unneeded);
         av_packet_unref(pkt);
         if (ret < 0) continue;
 
@@ -1159,11 +1095,29 @@ bool Player::SyncSeekAndDecode(double targetSec, bool clearCache) {
         });
     }
 
+    // Start over if frames got skipped that turn out to be needed: see above, or the
+    // target is past the last frame and that was one of them.
+    if (missingPts || (lastUnneededPts != AV_NOPTS_VALUE &&
+                       (!bestFrame || bestFrame->pts < lastUnneededPts))) {
+        av_packet_free(&pkt);
+        av_frame_free(&frame);
+        av_frame_free(&bestFrame);
+        return SyncSeekAndDecode(targetSec, /*skipUnneeded=*/false);
+    }
+
 done:
     av_packet_free(&pkt);
     av_frame_free(&frame);
 
     if (bestFrame) {
+        // Only prepare the final target frame (skip intermediates for speed)
+        VideoFramePtr prepared = PrepareFrame(m_videoDecoder, m_frameConverter, bestFrame);
+        if (!prepared && bestFrame->hw_frames_ctx && m_videoDecoder.FrameFailed()) {
+            // The flush at the start switches the decoder to software.
+            av_frame_free(&bestFrame);
+            return SyncSeekAndDecode(targetSec);
+        }
+
         double frameSec = static_cast<double>(bestFrame->pts) * av_q2d(tb);
         // If the user seeked to/past the file's end, set the clock to the
         // declared duration so Play() correctly recognises this as "at end"
@@ -1178,6 +1132,7 @@ done:
         }
         m_clock.SetTime(frameSec);
         m_lastDisplayedPts = bestFrame->pts;
+        m_decoderSyncPts = bestFrame->pts;
 
         if (m_hasAudio) {
             // Align audio to the actual landed video frame rather than
@@ -1194,133 +1149,39 @@ done:
             m_audioSkipUntil.store(frameSec, std::memory_order_relaxed);
         }
 
-        // Only prepare the final target frame (skip intermediates for speed)
-        bool staged = StageFrame(PrepareFrame(m_frameConverter, bestFrame),
-                                 /*putInCache=*/true);
-
         av_frame_free(&bestFrame);
-        return staged;
+        if (!prepared) return false;
+        StageFrame(std::move(prepared));
+        return true;
     }
 
     m_clock.SetTime(targetSec);
+    m_decoderSyncPts = m_lastDisplayedPts;  // Play() shouldn't go back to that one
     if (m_hasAudio) m_audioOutput.ResetPosition(targetSec);
     return false;
 }
 
-bool Player::SyncSeekAndDecodeBefore(double seekSec, int64_t maxPts) {
-    PROFILE_SCOPE();
-
-    // Flush state (same as SyncSeekAndDecode — we're repositioning). The
-    // frame cache is left alone: the decoded predecessors are ADDED to it.
-    m_videoDecoder.Flush();
-    if (m_hasAudio) m_audioDecoder.Flush();
-    m_videoPacketQueue.Flush();
-    m_audioPacketQueue.Flush();
-    m_decodedFrameQueue.Flush();
-    m_videoFrameQueue.Flush();
-    if (m_hasAudio) {
-        m_audioOutput.Flush();
-        m_audioOutput.ResetPosition(seekSec);
-        m_audioSkipUntil.store(kNoAudioSkip, std::memory_order_relaxed);
-    }
-
-    int attempt = 0;
-    double trySec = seekSec;
-    AVPacket* pkt = av_packet_alloc();
-    AVFrame* frame = av_frame_alloc();
-    // Keep decoding a few frames past the first frame with pts >= maxPts so
-    // that any B-frames with pts < maxPts that emit after (decode order !=
-    // display order) are still captured.
-    const int kReorderDepth = 8;
-    bool gotAny = false;
-
-    while (attempt < 4) {
-        m_videoDecoder.Flush();
-        m_demuxer.Seek(trySec);
-        m_pipelineFlushGen.fetch_add(1, std::memory_order_relaxed);
-        m_eof = false;
-
-        // Budget counts VIDEO packets only — audio/other streams interleaved
-        // in the read must not eat it. It has to outlast a full keyframe
-        // interval, or a long-GOP file's back-step lands wherever the budget
-        // ran out (potentially seconds before maxPts) instead of on the
-        // immediate predecessor.
-        int maxPackets = 5000;
-        int framesAtOrAfterMax = 0;
-        bool eofHit = false;
-
-        // Returns false once enough frames past maxPts have come out.
-        auto handleFrame = [&](AVFrame* f) -> bool {
-            if (f->pts < maxPts) {
-                // Cache every predecessor we had to decode anyway —
-                // subsequent back-steps hit these instead of re-seeking.
-                if (VideoFramePtr cf = PrepareFrame(m_frameConverter, f)) {
-                    m_frameCache.Put(std::move(cf));
-                    gotAny = true;
-                }
-            } else {
-                framesAtOrAfterMax++;
-            }
-            return framesAtOrAfterMax < kReorderDepth;
-        };
-
-        while (maxPackets > 0 && framesAtOrAfterMax < kReorderDepth) {
-            int ret = m_demuxer.ReadPacket(pkt);
-            if (ret == AVERROR_EOF) { m_eof = true; eofHit = true; break; }
-            if (ret < 0) break;
-
-            if (pkt->stream_index != m_demuxer.GetVideoStreamIndex()) {
-                av_packet_unref(pkt);
-                continue;
-            }
-            maxPackets--;
-            ret = m_videoDecoder.SendPacket(pkt);
-            av_packet_unref(pkt);
-            if (ret < 0) continue;
-
-            while (true) {
-                ret = m_videoDecoder.ReceiveFrame(frame);
-                if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) break;
-                if (ret < 0) break;
-
-                handleFrame(frame);
-                av_frame_unref(frame);
-            }
-        }
-
-        // Near the end the immediate predecessor can still be inside the
-        // decoder; without it an older frame would be taken for it.
-        if (eofHit)
-            m_videoDecoder.DrainAtEOF(frame, handleFrame);
-
-        if (gotAny) break;
-
-        // No frame with pts < maxPts found at this seek point — seek further
-        // back and retry. Happens near the head of a GOP when the keyframe
-        // itself has pts >= maxPts.
-        attempt++;
-        trySec -= 1.0;
-        if (trySec < 0.0) { trySec = 0.0; attempt = 99; } // last try, then give up
-    }
-
-    av_packet_free(&pkt);
-    av_frame_free(&frame);
-
-    if (!gotAny)
-        return false;
-
-    VideoFramePtr best = m_frameCache.FindBefore(maxPts);
-    if (!best)
-        return false;
-    m_clock.SetTime(static_cast<double>(best->pts) * av_q2d(m_demuxer.GetVideoTimeBase()));
-    m_lastDisplayedPts = best->pts;
-    StageFrame(std::move(best), /*putInCache=*/false);
-    return true;
+int Player::CacheChunkFrames() const {
+    // Not from the decoder: another thread may be replacing it.
+    const AVCodecParameters* par = m_demuxer.GetVideoCodecParams();
+    if (!par) return kCacheChunkFrames;
+    // Two bytes per sample above 8 bits, and 1.5 to 3 samples per pixel.
+    double bytes = static_cast<double>(par->width) * par->height * 4.0;
+    if (const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(par->format));
+        desc && m_yuvOutput)
+        bytes *= av_get_bits_per_pixel(desc) / 32.0 *
+                 (desc->comp[0].depth > 8 ? 16.0 / desc->comp[0].depth : 1.0);
+    const double fits = static_cast<double>(kMaxCacheBytes) / std::max(1.0, bytes);
+    return std::clamp(static_cast<int>(fits) / (kCacheChunksBehind + 1), 4, kCacheChunkFrames);
 }
 
-void Player::PostCacheWindowRequest(int64_t centerPts) {
+int64_t Player::CachePtsTolerance() const {
+    return static_cast<int64_t>(GetFrameDuration() / av_q2d(m_demuxer.GetVideoTimeBase())) / 4;
+}
+
+void Player::PostCacheRequest(int64_t centerPts) {
     if (!m_hasMedia || centerPts == AV_NOPTS_VALUE || !m_seekThreadRunning) return;
-    m_cacheWindowCenter.store(centerPts, std::memory_order_relaxed);
+    m_cacheCenter.store(centerPts, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lock(m_seekMutex);
         m_cacheRequest = true;
@@ -1328,247 +1189,169 @@ void Player::PostCacheWindowRequest(int64_t centerPts) {
     m_seekCv.notify_one();
 }
 
-int64_t Player::ProbeCacheKeyframeBefore(double sec) {
-    if (!m_cacheDemuxer.Seek(std::max(0.0, sec)))
-        return AV_NOPTS_VALUE;
-    AVPacket* pkt = av_packet_alloc();
-    int64_t kf = AV_NOPTS_VALUE;
-    for (int i = 0; i < 256; ++i) {
-        if (m_cacheDemuxer.ReadPacket(pkt) < 0) break;
-        bool video = pkt->stream_index == m_cacheDemuxer.GetVideoStreamIndex();
-        int64_t pts = pkt->pts;
-        av_packet_unref(pkt);
-        if (video) { kf = pts; break; }  // first video packet after a seek is the keyframe
-    }
-    av_packet_free(&pkt);
-    return kf;
+Player::CachePass Player::DecodeForCache(int64_t seekPts, int64_t keepFromPts,
+                                         const std::function<bool()>& shouldAbort,
+                                         const std::function<bool(VideoFramePtr)>& onFrame) {
+    m_cacheDecoder.Flush();
+    m_cacheDecoderPts = AV_NOPTS_VALUE;
+    const double tb = av_q2d(m_cacheDemuxer.GetVideoTimeBase());
+    if (!m_cacheDemuxer.Seek(std::max(0.0, static_cast<double>(seekPts) * tb)))
+        return CachePass::Aborted;
+    return ContinueForCache(keepFromPts, shouldAbort, onFrame);
 }
 
-bool Player::MaintainCacheWindow(int64_t centerPts, const std::function<bool()>& shouldAbort) {
+Player::CachePass Player::ContinueForCache(int64_t keepFromPts,
+                                           const std::function<bool()>& shouldAbort,
+                                           const std::function<bool(VideoFramePtr)>& onFrame) {
     PROFILE_SCOPE();
-    if (!m_hasMedia || centerPts == AV_NOPTS_VALUE) return false;
-    // Cache decoder failed to open — no window, stepping uses the sync paths.
-    if (m_cacheDemuxer.GetVideoStreamIndex() < 0) return false;
+    AVPacket* pkt = av_packet_alloc();
+    AVFrame* frame = av_frame_alloc();
+    CachePass result = CachePass::Aborted;
 
-    const double tbSec = av_q2d(m_cacheDemuxer.GetVideoTimeBase());
-    const double eps = GetFrameDuration() * 0.5;
-
-    // Decode forward from `seekSec` on the dedicated cache pipeline (the main
-    // decoder stays warm for Play), caching frames in [cacheMinPts,
-    // cacheMaxPtsExcl). Stops when `kfLimit` keyframes strictly past
-    // `pastPts` are reached (the limit-th one is not cached), at
-    // cacheMaxPtsExcl, at EOF, or on abort. At the frame-count cap it stops
-    // once past `pastPts`; while still at or before it, it slides the window
-    // (evicts the oldest frame) instead — a keyframe interval wider than the
-    // cap must still produce a window that covers the playhead, or the
-    // maintenance loop would clear-and-rebuild forever.
-    auto decodeChunk = [&](double seekSec, int64_t cacheMinPts, int64_t cacheMaxPtsExcl,
-                           int64_t pastPts, int kfLimit) {
-        PROFILE_SCOPE_N("CacheWindowChunk");
-        m_cacheDecoder.Flush();
-        if (!m_cacheDemuxer.Seek(std::max(0.0, seekSec))) return;
-
-        // Decoding from the file start: the first frame that lands in the
-        // window is a GOP anchor even when it isn't a keyframe. In a
-        // stream-copied clip the keyframe sits in edit-list pre-roll the
-        // decoder drops, and a window with no anchor at or before the
-        // playhead would be cleared and rebuilt forever.
-        bool anchorNext = seekSec <= 0.0;
-
-        AVPacket* pkt = av_packet_alloc();
-        AVFrame* frame = av_frame_alloc();
-        int kfsPast = 0;
-        bool stop = false, eofHit = false;
-        // VIDEO packets only (audio interleave must not eat the budget), and
-        // enough of them to cross the widest realistic keyframe interval —
-        // a rebuild that stops short of centerPts can never satisfy the
-        // contains-the-playhead check, so the policy loop would rebuild the
-        // same too-short window forever.
-        int maxPackets = 5000;
-
-        auto handleFrame = [&](AVFrame* f) -> bool {
-            if (f->pts != AV_NOPTS_VALUE) {
-                if (f->pts >= cacheMaxPtsExcl) return false;
-                if ((f->flags & AV_FRAME_FLAG_KEY) && f->pts > pastPts &&
-                    ++kfsPast >= kfLimit)
-                    return false;
-                if (f->pts >= cacheMinPts) {
-                    if (m_frameCache.Count() >= kMaxCacheFrames) {
-                        if (f->pts > pastPts) return false;  // capped and past the playhead — done
-                        m_frameCache.DiscardBefore(m_frameCache.StartPts() + 1);  // slide
-                    }
-                    if (VideoFramePtr cf = PrepareFrame(m_cacheConverter, f)) {
-                        if (anchorNext) {
-                            cf->keyframe = true;
-                            anchorNext = false;
-                        }
-                        m_frameCache.Put(std::move(cf));
-                    }
-                }
-            }
-            return true;
-        };
-
-        while (!stop && maxPackets > 0) {
-            if (shouldAbort && shouldAbort()) break;
-            int ret = m_cacheDemuxer.ReadPacket(pkt);
-            if (ret == AVERROR_EOF) { eofHit = true; break; }
-            if (ret < 0) break;
-            if (pkt->stream_index != m_cacheDemuxer.GetVideoStreamIndex()) {
-                av_packet_unref(pkt);
-                continue;
-            }
-            maxPackets--;
-            m_cacheDecoder.SendPacket(pkt);
-            av_packet_unref(pkt);
-            while (true) {
-                ret = m_cacheDecoder.ReceiveFrame(frame);
-                if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) break;
-                if (ret < 0) break;
-                bool keepGoing = handleFrame(frame);
-                av_frame_unref(frame);
-                if (!keepGoing) { stop = true; break; }
-            }
+    // Returns false when the caller has enough.
+    auto handleFrame = [&](AVFrame* f) {
+        if (f->pts == AV_NOPTS_VALUE) return true;
+        if (f->pts >= keepFromPts) {
+            VideoFramePtr prepared = PrepareFrame(m_cacheDecoder, m_cacheConverter, f);
+            if (!prepared) return true;  // comes again if the decoder switches to software
+            m_cacheDecoderPts = f->pts;
+            return onFrame(std::move(prepared));
         }
-        if (eofHit) {
-            m_cacheEofSeen = true;
-            m_cacheDecoder.DrainAtEOF(frame, handleFrame);
-        }
-        av_packet_free(&pkt);
-        av_frame_free(&frame);
+        m_cacheDecoderPts = f->pts;
+        return true;
     };
 
-    // Rebuild from scratch when the window doesn't contain the playhead.
-    int64_t startPts = m_frameCache.StartPts();
-    if (startPts == AV_NOPTS_VALUE || centerPts < startPts ||
-        centerPts > m_frameCache.EndPts()) {
-        m_frameCache.Clear();
-        m_cacheBofKf = AV_NOPTS_VALUE;
-        m_cacheEofSeen = false;
-
-        // Walk back kCacheGopsBehind keyframes from the playhead's GOP.
-        double t = static_cast<double>(centerPts) * tbSec;
-        int64_t kf = AV_NOPTS_VALUE;
-        for (int i = 0; i <= kCacheGopsBehind; ++i) {
-            int64_t k = ProbeCacheKeyframeBefore(t);
-            if (k == AV_NOPTS_VALUE) break;
-            if (kf != AV_NOPTS_VALUE && k >= kf) { m_cacheBofKf = kf; break; }
-            kf = k;
-            t = static_cast<double>(k) * tbSec - eps;
+    bool enough = false, drained = false;
+    while (!enough && !shouldAbort()) {
+        const int read = m_cacheDemuxer.ReadPacket(pkt);
+        if (read < 0) {
+            if (read == AVERROR_EOF) {
+                drained = true;
+                result = CachePass::FileEnd;
+                m_cacheDecoder.DrainAtEOF(frame, [&](AVFrame* f) {
+                    enough = !handleFrame(f);
+                    return !enough;
+                });
+                if (enough) result = CachePass::Done;
+            }
+            break;
         }
-        if (kf == AV_NOPTS_VALUE) return false;
-        // Frames more than a cap's worth before the playhead can never
-        // survive the slide — skip converting them. The few frames of margin
-        // guarantee that whenever this bound bites (keyframe interval wider
-        // than the cap), the finished window sits exactly AT the cap — the
-        // keyframe-less window check below relies on that to tell a slid
-        // window from a stub.
-        int64_t frameTicks = static_cast<int64_t>(GetFrameDuration() / tbSec);
-        // From the file start: the probe hit it, or the keyframe lies
-        // at/before t=0 (hidden pre-roll).
-        bool fromBof = m_cacheBofKf != AV_NOPTS_VALUE || static_cast<double>(kf) * tbSec <= 0.0;
-        decodeChunk(static_cast<double>(kf) * tbSec,
-                    centerPts - (kMaxCacheFrames + 8) * frameTicks, INT64_MAX,
-                    centerPts, kCacheGopsAhead + 1);
-        // A chunk that couldn't reach the playhead (aborted, or packet budget
-        // exhausted inside an extreme keyframe interval) can never satisfy
-        // the contains-the-playhead check above — looping would clear and
-        // rebuild the same too-short window forever. Stop; the next rest
-        // point posts a fresh request.
-        int64_t endPts = m_frameCache.EndPts();
-        if (endPts == AV_NOPTS_VALUE || endPts < centerPts) return false;
-        // The window's first frame is then the earliest presentable one: the
-        // start-of-file mark the grow-behind step compares against.
-        if (fromBof)
-            m_cacheBofKf = m_frameCache.StartPts();
-        return true;  // re-evaluate the policy on the next iteration
-    }
-
-    // Trim to the target window around the playhead's GOP.
-    std::vector<int64_t> kfs = m_frameCache.KeyframePts();
-    int g = -1;  // index of the playhead's GOP
-    for (size_t i = 0; i < kfs.size(); ++i)
-        if (kfs[i] <= centerPts) g = static_cast<int>(i);
-    if (g < 0) {
-        // No cached keyframe at/before the center. At the cap this is a
-        // window that slid past its GOP's keyframe (keyframe interval wider
-        // than the cap) — it covers the playhead as well as possible, nothing
-        // more to maintain. Below the cap it's a stub (e.g. just the frame a
-        // seek landing staged) — rebuild it into a real window.
-        if (m_frameCache.Count() >= kMaxCacheFrames) return false;
-        // Or it already starts at the first presentable frame: nothing
-        // earlier to find.
-        if (m_cacheBofKf != AV_NOPTS_VALUE && m_frameCache.StartPts() == m_cacheBofKf) return false;
-        m_frameCache.Clear();
-        return true;
-    }
-    // Keep the slid pre-keyframe frames when there aren't enough GOPs behind —
-    // they ARE the behind coverage in a wider-than-cap keyframe interval.
-    if (g >= kCacheGopsBehind)
-        m_frameCache.DiscardBefore(kfs[g - kCacheGopsBehind]);
-    if (g + kCacheGopsAhead + 1 < static_cast<int>(kfs.size()))
-        m_frameCache.DiscardAfter(kfs[g + kCacheGopsAhead + 1] - 1);
-
-    if (m_frameCache.Count() >= kMaxCacheFrames) return false;
-
-    // Grow one GOP toward whichever edge violates the policy.
-    startPts = m_frameCache.StartPts();
-    if (g < kCacheGopsBehind && m_cacheBofKf != startPts) {
-        int64_t prevKf = ProbeCacheKeyframeBefore(static_cast<double>(startPts) * tbSec - eps);
-        if (prevKf == AV_NOPTS_VALUE || prevKf >= startPts) {
-            m_cacheBofKf = startPts;  // the file starts here — nothing earlier
-        } else {
-            decodeChunk(static_cast<double>(prevKf) * tbSec, INT64_MIN, startPts,
-                        centerPts, 1 << 30);
-            // Nothing presentable before the window (hidden pre-roll): treat
-            // it as the file start, or this would retry forever.
-            if (m_frameCache.StartPts() == startPts && !(shouldAbort && shouldAbort()))
-                m_cacheBofKf = startPts;
-            return true;
+        if (pkt->stream_index == m_cacheDemuxer.GetVideoStreamIndex()) {
+            if (pkt->pts == AV_NOPTS_VALUE) m_cacheNeedsAll = true;
+            m_cacheDecoder.SendPacket(pkt, !m_cacheNeedsAll && pkt->pts < keepFromPts);
+            while (!enough && m_cacheDecoder.ReceiveFrame(frame) >= 0) {
+                enough = !handleFrame(frame);
+                av_frame_unref(frame);
+            }
+            if (enough) result = CachePass::Done;
         }
+        av_packet_unref(pkt);
     }
-    if (static_cast<int>(kfs.size()) - 1 - g < kCacheGopsAhead && !m_cacheEofSeen) {
-        int64_t endPts = m_frameCache.EndPts();
-        decodeChunk(static_cast<double>(endPts) * tbSec, endPts + 1, INT64_MAX,
-                    endPts, 2);
-        return true;
-    }
-    return false;  // window satisfies the policy
+    // Drained or stopped halfway, the decoder can't go on from here.
+    if (result != CachePass::Done || drained)
+        m_cacheDecoderPts = AV_NOPTS_VALUE;
+    av_packet_free(&pkt);
+    av_frame_free(&frame);
+    return result;
 }
 
-void Player::TrimCacheBehindPlayhead(int64_t displayedPts) {
-    if (m_frameCache.Count() == 0) return;
-    int64_t endPts = m_frameCache.EndPts();
-    std::vector<int64_t> kfs = m_frameCache.KeyframePts();
-    if (kfs.empty()) {
-        // Keyframe-less (slid) window: useless once the playhead leaves it.
-        if (displayedPts > endPts || displayedPts < m_frameCache.StartPts())
-            m_frameCache.Clear();
-        return;
+bool Player::MaintainCache(int64_t center, const std::function<bool()>& shouldAbort) {
+    PROFILE_SCOPE();
+    if (!m_hasMedia || center == AV_NOPTS_VALUE) return false;
+    if (m_cacheDemuxer.GetVideoStreamIndex() < 0) return false;
+
+    const int chunk = CacheChunkFrames();
+    const int maxBehind = kCacheChunksBehind * chunk;
+    const int64_t tolerance = CachePtsTolerance();
+    const double tb = av_q2d(m_cacheDemuxer.GetVideoTimeBase());
+    const int64_t frameTicks = std::max<int64_t>(1, static_cast<int64_t>(GetFrameDuration() / tb));
+
+    FrameCache::Window w = m_frameCache.GetWindow(center, tolerance);
+
+    // Start over at a new place. The frames before `center` come with the pass that
+    // decodes it anyway, back to the keyframe.
+    if (!w.contains) {
+        PROFILE_SCOPE_N("CacheRebuild");
+        m_frameCache.Clear();  // or both would count towards the memory limit
+        std::vector<VideoFramePtr> run;
+        int64_t end = AV_NOPTS_VALUE;
+        int after = 0;
+        const CachePass pass = DecodeForCache(center, center - maxBehind * frameTicks, shouldAbort,
+            [&](VideoFramePtr f) {
+                const int64_t pts = f->pts;
+                if (end != AV_NOPTS_VALUE) {
+                    if (pts <= end) return true;
+                    if (!m_frameCache.Append(end, std::move(f))) return false;
+                    end = pts;
+                    return ++after < chunk;
+                }
+                if (!run.empty() && pts <= run.back()->pts) return true;
+                if (static_cast<int>(run.size()) > maxBehind) run.erase(run.begin());
+                run.push_back(std::move(f));
+                if (pts < center - tolerance) return true;
+                m_frameCache.Reset(std::move(run));
+                end = pts;
+                return true;
+            });
+        if (pass == CachePass::FileEnd && end != AV_NOPTS_VALUE) m_frameCache.SetAtFileEnd(end);
+        // If it couldn't get there, trying again won't help.
+        return pass != CachePass::Aborted && m_frameCache.GetWindow(center, tolerance).contains;
     }
 
-    // GOP index of the playhead: cached GOPs count 0..kfs.size()-1; past the
-    // window end, uncached GOPs count on, estimated by the last cached GOP's
-    // length.
-    int g;
-    if (displayedPts > endPts) {
-        int64_t gopTicks = std::max<int64_t>(1, endPts + 1 - kfs.back());
-        int64_t past = (displayedPts - endPts - 1) / gopTicks + 1;
-        g = static_cast<int>(kfs.size()) - 1 +
-            static_cast<int>(std::min<int64_t>(past, kMaxCacheFrames));
-    } else {
-        g = -1;
-        for (size_t i = 0; i < kfs.size(); ++i)
-            if (kfs[i] <= displayedPts) g = static_cast<int>(i);
-        if (g < 0) return;  // playhead in the window's pre-keyframe (slid) part
+    m_frameCache.Trim(center, tolerance, maxBehind, chunk);
+    w = m_frameCache.GetWindow(center, tolerance);
+
+    // Ahead, frames cost little once the decoder is there. Getting it there means
+    // decoding from a keyframe, so don't do that for every step back and forth.
+    const bool canContinue = m_cacheDecoderPts == w.end;
+    const bool fillAhead = !w.atFileEnd && w.after < (canContinue ? chunk : chunk - chunk / 4);
+    const bool fillBehind = !w.atFileStart && w.before <= maxBehind - chunk;
+
+    if (fillAhead && !(fillBehind && w.before < w.after)) {
+        PROFILE_SCOPE_N("CacheAhead");
+        int64_t end = w.end;
+        int after = w.after;
+        auto append = [&](VideoFramePtr f) {
+            const int64_t pts = f->pts;
+            if (pts <= end) return true;
+            if (!m_frameCache.Append(end, std::move(f))) return false;
+            end = pts;
+            return ++after < chunk;
+        };
+        const CachePass pass = canContinue
+            ? ContinueForCache(end + 1, shouldAbort, append)
+            : DecodeForCache(end, end + 1, shouldAbort, append);
+        if (pass == CachePass::FileEnd) m_frameCache.SetAtFileEnd(end);
+        return pass != CachePass::Aborted;
     }
 
-    int firstKeep = g - kCacheGopsBehind;
-    if (firstKeep <= 0) return;
-    if (firstKeep >= static_cast<int>(kfs.size()))
-        m_frameCache.Clear();
-    else
-        m_frameCache.DiscardBefore(kfs[firstKeep]);
+    if (fillBehind) {
+        PROFILE_SCOPE_N("CacheBehind");
+        // The last `chunk` frames before the window. With an uneven frame rate there
+        // may be none within that time, and a seek can land too late, so look further
+        // back until there are, or the file starts.
+        int64_t from = w.start - chunk * frameTicks;
+        for (int64_t further = static_cast<int64_t>(1.0 / tb);; further *= 2) {
+            std::vector<VideoFramePtr> run;
+            const CachePass pass = DecodeForCache(from, from, shouldAbort, [&](VideoFramePtr f) {
+                if (f->pts >= w.start) return false;
+                if (!run.empty() && f->pts <= run.back()->pts) return true;
+                if (static_cast<int>(run.size()) >= chunk) run.erase(run.begin());
+                run.push_back(std::move(f));
+                return true;
+            });
+            if (pass == CachePass::Aborted) return false;
+            if (!run.empty()) {
+                m_frameCache.Prepend(w.start, std::move(run));
+                return true;
+            }
+            if (from <= 0) break;
+            from -= further;
+        }
+        m_frameCache.SetAtFileStart(w.start);
+        return true;
+    }
+    return false;
 }
 
 // Update the color mode, primaries and timeline label for what's on display.
@@ -1600,9 +1383,29 @@ const VideoFrame* Player::DisplayFrame(VideoFramePtr frame) {
 
 // --- TryGetVideoFrame (used during playback) ---
 
+void Player::StartClockAt(double sec) {
+    m_waitingForResumeFrame = false;
+    if (m_hasAudio) {
+        // Start the clock where the audio content resumes rather than at this
+        // frame's pts — the first queued frame can be up to one frame ahead of
+        // the pause point, and anchoring there would fast-forward the clock
+        // relative to the audio on every resume, leaving the rate servo a ~frame
+        // of lag to grind away each time.
+        double audioPos = m_audioOutput.GetPlaybackPosition();
+        if (std::fabs(audioPos - sec) < 0.150) sec = audioPos;
+    }
+    m_clock.SetTime(sec);
+    m_clock.SetPaused(false);
+    if (m_hasAudio) m_audioOutput.Resume();
+}
+
 const VideoFrame* Player::TryGetVideoFrame() {
     if (!m_hasMedia) return nullptr;
     PROFILE_SCOPE();
+
+    // A step that had to wait for its frame.
+    if (m_pendingStep && StepFromCache(m_pendingStep))
+        m_pendingStep = 0;
 
     // Return the frame staged by a synchronous decode (seek/step)
     if (VideoFramePtr staged = TakeStagedFrame()) {
@@ -1622,26 +1425,18 @@ const VideoFrame* Player::TryGetVideoFrame() {
         while (true) {
             int64_t pts = m_videoFrameQueue.PeekPts();
             if (pts == AV_NOPTS_VALUE) {
+                // Resuming on the last frame, there is none to wait for. Audio can
+                // still go on.
+                if (m_eof && m_drainedGen.load() == m_pipelineFlushGen.load() &&
+                    m_decodedFrameQueue.Size() == 0)
+                    StartClockAt(m_resumeTime);
                 return nullptr; // no frames yet, keep waiting
             }
             double frameSec = static_cast<double>(pts) * av_q2d(tb);
-            if (frameSec >= m_resumeTime - frameDur) {
+            if (frameSec >= m_resumeTime - frameDur &&
+                (m_resumePts == AV_NOPTS_VALUE || pts >= m_resumePts)) {
                 // This frame is at or near our resume point — start playback
-                m_waitingForResumeFrame = false;
-                // Start the clock where the audio content resumes rather
-                // than at this frame's pts — the first queued frame can be
-                // up to one frame ahead of the pause point, and anchoring
-                // there would fast-forward the clock relative to the audio
-                // on every resume, leaving the rate servo a ~frame of lag
-                // to grind away each time.
-                double startSec = frameSec;
-                if (m_hasAudio) {
-                    double audioPos = m_audioOutput.GetPlaybackPosition();
-                    if (std::fabs(audioPos - frameSec) < 0.150) startSec = audioPos;
-                }
-                m_clock.SetTime(startSec);
-                m_clock.SetPaused(false);
-                if (m_hasAudio) m_audioOutput.Resume();
+                StartClockAt(frameSec);
                 break;
             }
             // Drop this frame — it's before our resume point
@@ -1692,12 +1487,11 @@ const VideoFrame* Player::TryGetVideoFrame() {
             m_clock.SetTime(frameSec);
     }
 
-    // No cache Put here: the step-back cache is only populated at rest
-    // (pause / post-seek / stepping), never during playback — playback can
-    // drop or skip frames, which would leave holes in it. It IS shed here:
-    // GOPs falling out of the step-back policy are dropped as the playhead
-    // advances.
-    TrimCacheBehindPlayhead(best->pts);
+    // The step cache isn't filled during playback, as frames can get skipped. But
+    // drop what the playhead leaves behind.
+    if (m_frameCache.Count() > 0)
+        m_frameCache.Trim(best->pts, CachePtsTolerance(),
+                          kCacheChunksBehind * CacheChunkFrames(), INT_MAX);
     return DisplayFrame(std::move(best));
 }
 
@@ -1707,7 +1501,7 @@ void Player::WaitForSeek() {
     PROFILE_WAIT_SCOPE();
     // Spin-wait until no seek is pending or in flight. Checking m_seekBusy
     // alone is not enough: SeekTo posts m_seekRequest and returns before the
-    // seek thread wakes and marks itself busy. Cache-window maintenance is
+    // seek thread wakes and marks itself busy. Step cache maintenance is
     // deliberately NOT awaited — the cache is mutexed, and stepping must not
     // block on background fills.
     while (true) {
@@ -1904,9 +1698,6 @@ void Player::VideoDecodeThread() {
     AVFrame* frame = av_frame_alloc();
     AVFrame* held = nullptr;  // frame awaiting push (preserved across park)
     uint64_t heldGen = 0;
-    // Flush generation whose decoder was drained at EOF. Not "has m_eof been
-    // false since": on a very short file it can flip back before we look.
-    uint64_t drainedGen = UINT64_MAX;
 
     while (true) {
         if (!WorkerParkOrExit()) break;
@@ -1925,7 +1716,11 @@ void Player::VideoDecodeThread() {
         // EOF idle: drain decoder once, then poll until state changes.
         if (m_eof.load(std::memory_order_relaxed) && m_videoPacketQueue.Empty()) {
             const uint64_t gen = m_pipelineFlushGen.load(std::memory_order_relaxed);
-            if (drainedGen != gen) {
+            // Not "has m_eof been false since": on a very short file it can flip
+            // back before we look.
+            // A frame can also fail after that, then the decoder has more to give.
+            if (m_drainedGen.load(std::memory_order_relaxed) != gen ||
+                m_videoDecoder.SwitchPending()) {
                 m_videoDecoder.DrainAtEOF(frame, [&](AVFrame* f) {
                     if (m_decodedFrameQueue.Push(f)) return true;
                     // Park requested. Save for redelivery, drain the rest after.
@@ -1935,7 +1730,7 @@ void Player::VideoDecodeThread() {
                     return false;
                 });
                 if (held) continue;  // top-of-loop handles the park
-                drainedGen = gen;
+                m_drainedGen.store(gen);
             }
             std::unique_lock<std::mutex> lk(m_pipelineMutex);
             m_pipelineCv.wait_for(lk, std::chrono::milliseconds(50), [&] {
@@ -1975,10 +1770,11 @@ void Player::VideoDecodeThread() {
 }
 
 // Convert stage: decoded AVFrames in, display-ready VideoFrames out. Usually
-// just takes a reference (the GPU converts); formats that need sws_scale do
-// the conversion here. Running that on its own thread keeps decode and
-// sws_scale in parallel — together they can't sustain high-speed playback rates
-// serially — and keeps both off the main thread.
+// just takes a reference (the GPU converts), after waiting for the GPU if that
+// decoded the frame. Hardware frames that can't be drawn directly are copied to
+// system memory and formats that need sws_scale are converted here. Running that
+// on its own thread keeps it parallel to decoding — together they can't sustain
+// high-speed playback rates serially — and keeps both off the main thread.
 void Player::ConvertThread() {
     SetCurrentThreadName(L"ScrubCut Convert");
     PROFILE_THREAD("Player Convert");
@@ -2017,7 +1813,7 @@ void Player::ConvertThread() {
             }
         }
 
-        VideoFramePtr cf = PrepareFrame(m_frameConverter, frame);
+        VideoFramePtr cf = PrepareFrame(m_videoDecoder, m_frameConverter, frame);
         av_frame_unref(frame);
         if (!cf) continue;
         if (!m_videoFrameQueue.Push(cf)) {
@@ -2128,18 +1924,6 @@ void Player::FlushPipelineState() {
     m_decodedFrameQueue.Flush();
     m_videoFrameQueue.Flush();
     m_pipelineFlushGen.fetch_add(1, std::memory_order_relaxed);
-}
-
-bool Player::TickPipelineOneFrame(int timeoutMs) {
-    PROFILE_SCOPE();
-    UnparkPipeline();
-    bool got;
-    {
-        PROFILE_WAIT_SCOPE_N("WaitFrameReady");
-        got = m_videoFrameQueue.WaitForOne(timeoutMs);
-    }
-    ParkPipeline();
-    return got;
 }
 
 void Player::SetupResampler() {

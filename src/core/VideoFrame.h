@@ -31,7 +31,8 @@ struct VideoColorTags {
 
 // A decoded video frame, ready to upload. Holds either
 //  - a reference to the decoder's own YUV frame, converted to RGB on the GPU
-//    (nearly all video), or
+//    (nearly all video). Its planes are in system memory, or still in the GPU
+//    texture they were decoded to (yuvFrame->hw_frames_ctx is set), or
 //  - 4-byte-per-pixel RGB converted on the CPU (RGBA for SDR, packed 10-bit for
 //    HDR — see FrameConverter), for formats the GPU pass doesn't handle.
 // Ref-counted and shared between the frame queue, the frame cache, and the
@@ -57,7 +58,8 @@ struct VideoFrame {
     static constexpr float kDefaultPeakNits = 1000.0f;
     float peakNits = 0.0f;
 
-    bool keyframe = false;  // GOP boundary — drives the frame cache's window policy
+    bool hardware = false;  // decoded by the GPU
+    const char* fallbackReason = nullptr;  // see VideoDecoder::FallbackReason
 
     // YUV frames: owned reference to the decoded planes. The decoder may still
     // be reading them as a reference picture, so never write to them.
