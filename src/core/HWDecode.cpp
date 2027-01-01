@@ -134,11 +134,13 @@ const char* WhyNot(const AVCodecParameters* par) {
         case AV_CODEC_ID_AV1: break;
         default: return "Hardware decoding only supports H.264, HEVC, VP9 and AV1.";
     }
-    // GPUs decode 4:2:0 in 8 or 10 bits, into surfaces of even size. (Most do
-    // not take 10-bit H.264: VideoDecoder finds out and falls back.)
+    // GPUs decode 4:2:0 in 8 or 10 bits, and some HEVC in 4:2:2 10-bit (on Windows
+    // with our FFmpeg patch), into surfaces of even size. Where one can't, as with
+    // 10-bit H.264 on most, VideoDecoder finds out and falls back.
     if (par->format != AV_PIX_FMT_YUV420P && par->format != AV_PIX_FMT_YUVJ420P &&
-        par->format != AV_PIX_FMT_YUV420P10)
-        return "Hardware decoding only supports 8 and 10-bit 4:2:0 video.";
+        par->format != AV_PIX_FMT_YUV420P10 &&
+        !(par->codec_id == AV_CODEC_ID_HEVC && par->format == AV_PIX_FMT_YUV422P10))
+        return "Hardware decoding doesn't support this video's pixel format.";
     if ((par->width | par->height) & 1)
         return "The GPU can't decode video with an odd width or height.";
 
@@ -192,7 +194,8 @@ bool CanDrawDirectly(AVFrame* frame) {
         return false;
 #ifdef _WIN32
     const auto* frames = reinterpret_cast<const AVHWFramesContext*>(frame->hw_frames_ctx->data);
-    if (frames->sw_format != AV_PIX_FMT_NV12 && frames->sw_format != AV_PIX_FMT_P010)
+    if (frames->sw_format != AV_PIX_FMT_NV12 && frames->sw_format != AV_PIX_FMT_P010 &&
+        frames->sw_format != AV_PIX_FMT_Y210)
         return false;
     // Not the same with two GPUs, when one decodes and the other one draws. Windows
     // has only one device object per GPU, so comparing pointers is enough.
@@ -213,7 +216,9 @@ bool CanDrawDirectly(AVFrame* frame) {
         case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:
         case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
         case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange:
-        case kCVPixelFormatType_420YpCbCr10BiPlanarFullRange: break;
+        case kCVPixelFormatType_420YpCbCr10BiPlanarFullRange:
+        case kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange:
+        case kCVPixelFormatType_422YpCbCr10BiPlanarFullRange: break;
         default: return false;
     }
     // The picture must start at the surface's first pixel.

@@ -152,23 +152,26 @@ bool FrameConverter::WrapYUV(const AVFrame* frame, const VideoColorTags& stream,
     if (!desc || (desc->flags & kUnsupported) || desc->nb_components != 3)
         return false;
 
-    // Accept exactly Y | U | V and Y | UV planes, 8 to 16 bits per sample.
+    // Accept exactly Y | U | V and Y | UV planes, 8 to 16 bits per sample, and Y210.
     const AVComponentDescriptor& y = desc->comp[0];
     const AVComponentDescriptor& u = desc->comp[1];
     const AVComponentDescriptor& v = desc->comp[2];
     const int bytes = (y.depth > 8) ? 2 : 1;
     if (y.depth < 8 || y.depth > 16 || u.depth != y.depth || v.depth != y.depth ||
-        u.shift != y.shift || v.shift != y.shift ||
-        y.plane != 0 || y.step != bytes || y.offset != 0 || u.plane != 1 || u.offset != 0)
+        u.shift != y.shift || v.shift != y.shift)
         return false;
-    const bool planar = v.plane == 2 && v.offset == 0 && u.step == bytes && v.step == bytes;
-    const bool interleaved = v.plane == 1 && v.offset == bytes && u.step == 2 * bytes &&
-                             v.step == 2 * bytes;
-    if (!planar && !interleaved)
+    const bool packed = fmt == AV_PIX_FMT_Y210;
+    const bool separate = y.plane == 0 && y.step == bytes && y.offset == 0 &&
+                          u.plane == 1 && u.offset == 0;
+    const bool planar = separate && v.plane == 2 && v.offset == 0 && u.step == bytes &&
+                        v.step == bytes;
+    const bool interleaved = separate && v.plane == 1 && v.offset == bytes &&
+                             u.step == 2 * bytes && v.step == 2 * bytes;
+    if (!planar && !interleaved && !packed)
         return false;
 
     YUVLayout yuv;
-    yuv.planes = planar ? 3 : 2;
+    yuv.planes = planar ? 3 : interleaved ? 2 : 1;
     yuv.bytesPerSample = bytes;
     yuv.log2ChromaW = desc->log2_chroma_w;
     yuv.log2ChromaH = desc->log2_chroma_h;
