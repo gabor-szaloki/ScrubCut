@@ -264,7 +264,11 @@ void Player::Close() {
     PROFILE_SCOPE();
     // Stop seek thread first (it may park/unpark the pipeline).
     if (m_seekThreadRunning) {
-        m_stopSeekThread = true;
+        {
+            // Under the lock, or the thread could miss the wake-up and never exit.
+            std::lock_guard<std::mutex> lock(m_seekMutex);
+            m_stopSeekThread = true;
+        }
         m_seekCv.notify_one();
         if (m_seekThread.joinable()) m_seekThread.join();
         m_seekThreadRunning = false;
