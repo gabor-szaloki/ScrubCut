@@ -20,6 +20,9 @@
 #endif
 
 extern "C" {
+#ifdef __APPLE__
+#include <libavcodec/videotoolbox.h>
+#endif
 #include <libavutil/hwcontext.h>
 #ifdef _WIN32
 #include <libavutil/hwcontext_d3d12va.h>
@@ -182,7 +185,7 @@ void SetRenderDevice(SDL_GPUDevice* device) {
     s_renderDevice.store(native, std::memory_order_relaxed);
 }
 
-bool CanDrawDirectly(const AVFrame* frame) {
+bool CanDrawDirectly(AVFrame* frame) {
     void* renderDevice = s_renderDevice.load(std::memory_order_relaxed);
     if (!renderDevice || !frame->hw_frames_ctx || frame->format != kPixelFormat)
         return false;
@@ -201,6 +204,8 @@ bool CanDrawDirectly(const AVFrame* frame) {
            desc.Height >= static_cast<UINT>(frame->height) &&
            !(frame->crop_left | frame->crop_right | frame->crop_top | frame->crop_bottom);
 #elif defined(__APPLE__)
+    if (!WaitDecoded(frame))
+        return false;
     // Any GPU can sample the surfaces, as they're shared between devices.
     auto* pixels = reinterpret_cast<CVPixelBufferRef>(frame->data[3]);
     if (!pixels || !CVPixelBufferGetIOSurface(pixels) || CVPixelBufferGetPlaneCount(pixels) != 2)
@@ -223,7 +228,7 @@ bool CanDrawDirectly(const AVFrame* frame) {
 #endif
 }
 
-bool WaitDecoded(const AVFrame* frame) {
+bool WaitDecoded(AVFrame* frame) {
     PROFILE_WAIT_SCOPE_N("HWDecode::WaitDecoded");
 #ifdef _WIN32
     const AVD3D12VASyncContext& sync = reinterpret_cast<const AVD3D12VAFrame*>(frame->data[0])->sync_ctx;
@@ -232,9 +237,12 @@ bool WaitDecoded(const AVFrame* frame) {
         FAILED(sync.fence->SetEventOnCompletion(sync.fence_value, nullptr)))
         return false;
     return sync.fence->GetCompletedValue() != UINT64_MAX;  // device lost
+#elif defined(__APPLE__)
+    // From our FFmpeg patch, see vcpkg-overlays/ffmpeg.
+    return av_videotoolbox_wait_frame(frame) >= 0;
 #else
     (void)frame;
-    return true;  // VideoToolbox only hands out finished frames
+    return true;
 #endif
 }
 

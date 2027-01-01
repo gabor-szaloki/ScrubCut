@@ -42,7 +42,7 @@ public:
     // Whether a hardware frame can be drawn from the GPU memory it's in. Then call
     // WaitDecoded instead of Download. Same rules, but the frame stays there, and may
     // be smaller than its texture: only the top left part is to be shown.
-    bool CanDrawDirectly(const AVFrame* frame) const;
+    bool CanDrawDirectly(AVFrame* frame) const;
     bool WaitDecoded(AVFrame* frame);
 
     // Whether one of these failed and the switch to software is still to come
@@ -103,6 +103,9 @@ private:
     bool BreaksReferences(const AVPacket* firstPacket) const;
     // Whether hardware decoding failed, as opposed to the stream being damaged.
     bool IsHardwareFailure(int ret) const;
+    // Whether not to use this hardware frame, as one before it failed. The decoder
+    // starts over from that one, so this one comes again too.
+    bool ComesAgain() const { return m_restarting.load(std::memory_order_acquire); }
     // Replace the hardware decoder with a software one in the same state.
     int FallBackToSoftware();
     // Note what's about to make it fall back. The first reason counts.
@@ -130,6 +133,7 @@ private:
     bool m_formatRejected = false;  // the GPU can't decode this stream
     std::atomic<const char*> m_fallbackReason{nullptr};
     std::atomic<bool> m_downloadFailed{false};
+    std::atomic<bool> m_restarting{false};  // since then, until the next flush
     std::atomic<int64_t> m_failedPts{AV_NOPTS_VALUE};  // first frame that failed to download
     AVBufferPool* m_downloadPool = nullptr;  // used by Download only
     size_t m_downloadPoolSize = 0;
@@ -137,13 +141,18 @@ private:
     // Frames taken out of the codec that are still to be returned.
     std::deque<AVFrame*> m_pending;
 
-    // For FallBackToSoftware: packets sent to hardware since the last keyframe.
+    // For FallBackToSoftware: packets sent to hardware, from a keyframe on. That's the
+    // last one with at least kMinReplayPackets after it, as a frame can turn out to
+    // have failed when that many more were sent (being decoded, held back for
+    // reordering, and in the player's queue).
+    static constexpr size_t kMinReplayPackets = 32;
     static constexpr int64_t kMaxReplayBytes = 128 * 1024 * 1024;
     std::deque<AVPacket*> m_replay;
     int64_t m_replayBytes = 0;
     bool m_replayOverflow = false;  // GOP too big to keep
     bool m_draining = false;        // end of stream was signaled
     bool m_skipToKeyframe = false;  // fell back without a complete GOP
+    int64_t m_resumeAfter = AV_NOPTS_VALUE;  // fell back, drop the frames up to here
 
     // Last frame handed out, and its distance from the one before (see FinishFrame).
     int64_t m_lastPts = AV_NOPTS_VALUE;

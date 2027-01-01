@@ -20,6 +20,7 @@ vcpkg_from_github(
         0049-fix-twolame-pkgconfig.patch
         0050-fix-test-ld-absolute-lib-paths.patch
         1000-videotoolbox-no-opengl-surfaces.patch # ScrubCut, see README.md
+        1001-videotoolbox-several-frames-at-once.patch # ScrubCut, see README.md
 )
 
 if(SOURCE_PATH MATCHES " ")

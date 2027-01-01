@@ -40,12 +40,13 @@ AVBufferRef* RefDevice();
 // decoder's textures. nullptr: always copy them. -copyframes forces that too.
 void SetRenderDevice(SDL_GPUDevice* device);
 
-// Whether the render device can sample this hardware frame as it is.
-bool CanDrawDirectly(const AVFrame* frame);
+// Whether the render device can sample this hardware frame as it is. On macOS that's
+// only known once it's decoded, so there this waits for it.
+bool CanDrawDirectly(AVFrame* frame);
 
-// Wait until the GPU has finished decoding this frame. Returns false if it never
-// will, as the GPU was reset or removed.
-bool WaitDecoded(const AVFrame* frame);
+// Wait until the GPU has finished decoding this frame. Returns false if it failed.
+// May be called again for the same frame, and from any thread.
+bool WaitDecoded(AVFrame* frame);
 
 // Release the device. Must precede Profiler::Shutdown().
 void Shutdown();

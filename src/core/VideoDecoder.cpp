@@ -135,6 +135,7 @@ void VideoDecoder::Close() {
     m_hardware = false;
     m_fallbackReason.store(nullptr, std::memory_order_relaxed);
     m_downloadFailed.store(false, std::memory_order_relaxed);
+    m_restarting.store(false, std::memory_order_relaxed);
     // Frames still in use keep their buffers.
     av_buffer_pool_uninit(&m_downloadPool);
     m_downloadPoolSize = 0;
@@ -232,9 +233,33 @@ bool VideoDecoder::IsHardwareFailure(int ret) const {
 }
 
 void VideoDecoder::RememberPacket(const AVPacket* pkt) {
-    if (pkt->flags & AV_PKT_FLAG_KEY)
+    const bool key = pkt->flags & AV_PKT_FLAG_KEY;
+    if (key && m_replayOverflow)
         ClearReplay();
     if (m_replayOverflow) return;
+
+    // Where the second GOP starts, or the end if there's only one.
+    auto secondGop = [&] {
+        size_t i = 1;
+        while (i < m_replay.size() && !(m_replay[i]->flags & AV_PKT_FLAG_KEY)) i++;
+        return std::min(i, m_replay.size());
+    };
+    auto dropFirst = [&](size_t count) {
+        for (; count > 0; count--) {
+            m_replayBytes -= m_replay.front()->size;
+            av_packet_free(&m_replay.front());
+            m_replay.pop_front();
+        }
+    };
+    // Drop GOPs that are far enough back, and earlier if they take up too much.
+    while (!m_replay.empty()) {
+        const size_t next = secondGop();
+        const bool last = next == m_replay.size();
+        const bool tooBig = m_replayBytes + pkt->size > kMaxReplayBytes;
+        if (last ? !(key && tooBig) : !tooBig && m_replay.size() - next < kMinReplayPackets)
+            break;
+        dropFirst(next);
+    }
     AVPacket* ref = (m_replayBytes + pkt->size <= kMaxReplayBytes) ? av_packet_clone(pkt) : nullptr;
     if (!ref) {
         ClearReplay();
@@ -252,6 +277,7 @@ void VideoDecoder::ClearReplay() {
     m_replayOverflow = false;
     m_draining = false;
     m_skipToKeyframe = false;
+    m_resumeAfter = AV_NOPTS_VALUE;
 }
 
 void VideoDecoder::ClearPending() {
@@ -288,6 +314,8 @@ int VideoDecoder::FallBackToSoftware() {
     m_lastPts = AV_NOPTS_VALUE;
     m_lastStep = 0;
 
+    m_resumeAfter = resumeAfter;
+
     const bool opened = OpenCodec(false);
     auto receiveAll = [&] {
         while (AVFrame* f = av_frame_alloc()) {
@@ -295,10 +323,7 @@ int VideoDecoder::FallBackToSoftware() {
                 av_frame_free(&f);
                 break;
             }
-            if (resumeAfter == AV_NOPTS_VALUE || f->pts == AV_NOPTS_VALUE || f->pts > resumeAfter)
-                m_pending.push_back(f);
-            else
-                av_frame_free(&f);
+            m_pending.push_back(f);
         }
     };
     for (AVPacket* p : packets) {
@@ -340,6 +365,18 @@ int VideoDecoder::SendToCodec(const AVPacket* pkt) {
 int VideoDecoder::ReceiveFromCodec(AVFrame* frame) {
     int ret = avcodec_receive_frame(m_codecCtx, frame);
     if (ret < 0) return ret;
+    if (m_resumeAfter != AV_NOPTS_VALUE) {
+        // Replayed after a fallback. The caller already has the frames up to here.
+        // (Some only come out with later packets, as the decoder uses threads.)
+        FinishFrame(frame);
+        while (frame->pts != AV_NOPTS_VALUE && frame->pts <= m_resumeAfter) {
+            ret = avcodec_receive_frame(m_codecCtx, frame);
+            if (ret < 0) return ret;
+            FinishFrame(frame);
+        }
+        m_resumeAfter = AV_NOPTS_VALUE;
+        return 0;
+    }
 #ifdef _WIN32
     // Things FFmpeg's D3D12 decoder gets wrong: it ignores film grain, and makes
     // surfaces too small for pictures that are cropped at the left or top.
@@ -417,11 +454,18 @@ int VideoDecoder::ReceiveFrame(AVFrame* frame) {
 bool VideoDecoder::Download(AVFrame* frame) {
     if (!frame->hw_frames_ctx) return true;
     PROFILE_SCOPE();
+    if (ComesAgain()) return false;
 
     const auto* hw = reinterpret_cast<const AVHWFramesContext*>(frame->hw_frames_ctx->data);
     AVFrame* sw = av_frame_alloc();
     int ret = AVERROR(ENOMEM);
 #ifdef __APPLE__
+    if (!HWDecode::WaitDecoded(frame)) {
+        av_frame_free(&sw);
+        SetFallbackReason("The GPU failed to decode this video.");
+        SetDownloadFailed(frame, "decoding it failed");
+        return false;
+    }
     // The CPU can read the decoder's surfaces directly, and VideoToolbox makes
     // more of them as needed, so just hold on to this one. (They count towards
     // the system's memory use, not the app's.)
@@ -484,14 +528,16 @@ void VideoDecoder::SetDownloadFailed(const AVFrame* frame, const char* error) {
     if (DownloadFailed()) return;
     LOG_WARN("Getting a frame from the GPU failed: %s", error);
     m_failedPts.store(frame->pts, std::memory_order_relaxed);
+    m_restarting.store(true, std::memory_order_release);
     m_downloadFailed.store(true, std::memory_order_release);
 }
 
-bool VideoDecoder::CanDrawDirectly(const AVFrame* frame) const {
-    return !(m_cropTop | m_cropLeft) && HWDecode::CanDrawDirectly(frame);
+bool VideoDecoder::CanDrawDirectly(AVFrame* frame) const {
+    return !ComesAgain() && !(m_cropTop | m_cropLeft) && HWDecode::CanDrawDirectly(frame);
 }
 
 bool VideoDecoder::WaitDecoded(AVFrame* frame) {
+    if (ComesAgain()) return false;
     if (!HWDecode::WaitDecoded(frame)) {
         SetDownloadFailed(frame, "the GPU was reset or removed");
         return false;
@@ -531,6 +577,7 @@ void VideoDecoder::Flush() {
     }
     // Leftover hardware frames can still have failed after a fallback.
     m_downloadFailed.store(false, std::memory_order_relaxed);
+    m_restarting.store(false, std::memory_order_relaxed);
 }
 
 void VideoDecoder::DrainAtEOF(AVFrame* tmp, const std::function<bool(AVFrame*)>& onFrame) {

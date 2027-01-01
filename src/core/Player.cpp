@@ -1717,7 +1717,9 @@ void Player::VideoDecodeThread() {
             const uint64_t gen = m_pipelineFlushGen.load(std::memory_order_relaxed);
             // Not "has m_eof been false since": on a very short file it can flip
             // back before we look.
-            if (m_drainedGen.load(std::memory_order_relaxed) != gen) {
+            // A frame can also fail after that, then the decoder has more to give.
+            if (m_drainedGen.load(std::memory_order_relaxed) != gen ||
+                m_videoDecoder.DownloadFailed()) {
                 m_videoDecoder.DrainAtEOF(frame, [&](AVFrame* f) {
                     if (m_decodedFrameQueue.Push(f)) return true;
                     // Park requested. Save for redelivery, drain the rest after.
