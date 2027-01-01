@@ -40,14 +40,17 @@ public:
     bool Download(AVFrame* frame);
 
     // Whether a hardware frame can be drawn from the GPU memory it's in. Then call
-    // WaitDecoded instead of Download. Same rules, but the frame stays there, and may
-    // be smaller than its texture: only the top left part is to be shown.
+    // WaitDecoded instead of Download. Same rules, but the frame stays there, and
+    // container cropping is only noted in its crop fields.
     bool CanDrawDirectly(AVFrame* frame) const;
     bool WaitDecoded(AVFrame* frame);
 
-    // Whether one of these failed and the switch to software is still to come
-    // (with the next packet, frame or flush).
-    bool DownloadFailed() const { return m_downloadFailed.load(std::memory_order_acquire); }
+    // Whether one of these has failed. From then on they fail for every hardware frame:
+    // the decoder starts over in software from the failed one, so they all come again.
+    bool FrameFailed() const { return m_frameFailed.load(std::memory_order_acquire); }
+    // Whether that switch is still to come (with the next packet, frame or flush). Only
+    // to be called by the thread that decodes.
+    bool SwitchPending() const { return m_hardware && FrameFailed(); }
 
     // Why it decodes in software although it was asked for hardware: a sentence for
     // the user, or nullptr if it doesn't. May be called from any thread.
@@ -104,18 +107,15 @@ private:
     bool BreaksReferences(const AVPacket* firstPacket) const;
     // Whether hardware decoding failed, as opposed to the stream being damaged.
     bool IsHardwareFailure(int ret) const;
-    // Whether not to use this hardware frame, as one before it failed. The decoder
-    // starts over from that one, so this one comes again too.
-    bool ComesAgain() const { return m_restarting.load(std::memory_order_acquire); }
     // Replace the hardware decoder with a software one in the same state.
     int FallBackToSoftware();
     // Note what's about to make it fall back. The first reason counts.
     void SetFallbackReason(const char* reason);
     void RememberPacket(const AVPacket* pkt);
-    void ClearReplay();
+    void ResetReplay();
     void ClearPending();
     // A frame couldn't be read. Has the decoder switch to software.
-    void SetDownloadFailed(const AVFrame* frame, const char* error);
+    void SetFrameFailed(const AVFrame* frame, const char* error);
     int SendToCodec(const AVPacket* pkt);
     int ReceiveFromCodec(AVFrame* frame);
 
@@ -133,9 +133,8 @@ private:
     bool m_started = false;         // got a packet since it was opened or flushed
     bool m_formatRejected = false;  // the GPU can't decode this stream
     std::atomic<const char*> m_fallbackReason{nullptr};
-    std::atomic<bool> m_downloadFailed{false};
-    std::atomic<bool> m_restarting{false};  // since then, until the next flush
-    std::atomic<int64_t> m_failedPts{AV_NOPTS_VALUE};  // first frame that failed to download
+    std::atomic<bool> m_frameFailed{false};
+    std::atomic<int64_t> m_failedPts{AV_NOPTS_VALUE};  // of the first one
     AVBufferPool* m_downloadPool = nullptr;  // used by Download only
     size_t m_downloadPoolSize = 0;
 

@@ -201,10 +201,14 @@ bool FrameConverter::WrapYUV(const AVFrame* frame, const VideoColorTags& stream,
     const double cScale = texToCode / (fullRange ? maxCode : 224.0 * unit);
     const double cOffset = fullRange ? 128.0 * unit / maxCode : 128.0 / 224.0;
 
+    // Only frames on the GPU still have something to crop.
+    dst.width = frame->width - static_cast<int>(frame->crop_left + frame->crop_right);
+    dst.height = frame->height - static_cast<int>(frame->crop_top + frame->crop_bottom);
+
     double kr, kb;
     SetColor(frame, stream, dst);
     LumaWeights(ResolveColorSpace(frame->colorspace, dst.colorMode,
-                                  frame->width, frame->height), kr, kb);
+                                  dst.width, dst.height), kr, kb);
     const double kg = 1.0 - kr - kb;
     const double cb[3] = { 0.0, -2.0 * kb * (1.0 - kb) / kg, 2.0 * (1.0 - kb) };
     const double cr[3] = { 2.0 * (1.0 - kr), -2.0 * kr * (1.0 - kr) / kg, 0.0 };
@@ -221,8 +225,6 @@ bool FrameConverter::WrapYUV(const AVFrame* frame, const VideoColorTags& stream,
     av_frame_free(&dst.yuvFrame);
     dst.yuvFrame = ref;
     dst.yuv = yuv;
-    dst.width = frame->width;
-    dst.height = frame->height;
     return true;
 }
 

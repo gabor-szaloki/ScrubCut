@@ -74,8 +74,6 @@ bool VideoDecoder::OpenCodec(bool hardware) {
     m_hardware = false;
     m_started = false;
     m_formatRejected = false;
-    m_downloadFailed.store(false, std::memory_order_relaxed);
-    m_failedPts.store(AV_NOPTS_VALUE, std::memory_order_relaxed);
 
     // The default AV1 decoder (dav1d) is software only.
     const AVCodec* codec = (hardware && m_params->codec_id == AV_CODEC_ID_AV1)
@@ -128,14 +126,14 @@ bool VideoDecoder::OpenCodec(bool hardware) {
 void VideoDecoder::Close() {
     m_lastPts = AV_NOPTS_VALUE;
     m_lastStep = 0;
-    ClearReplay();
+    ResetReplay();
     ClearPending();
     avcodec_free_context(&m_codecCtx);
     avcodec_parameters_free(&m_params);
     m_hardware = false;
     m_fallbackReason.store(nullptr, std::memory_order_relaxed);
-    m_downloadFailed.store(false, std::memory_order_relaxed);
-    m_restarting.store(false, std::memory_order_relaxed);
+    m_frameFailed.store(false, std::memory_order_relaxed);
+    m_failedPts.store(AV_NOPTS_VALUE, std::memory_order_relaxed);
     // Frames still in use keep their buffers.
     av_buffer_pool_uninit(&m_downloadPool);
     m_downloadPoolSize = 0;
@@ -223,14 +221,14 @@ bool VideoDecoder::BreaksReferences(const AVPacket* pkt) const {
 }
 
 bool VideoDecoder::IsHardwareFailure(int ret) const {
-    return m_formatRejected || DownloadFailed() ||
+    return m_formatRejected || SwitchPending() ||
            (ret < 0 && ret != AVERROR(EAGAIN) && ret != AVERROR_EOF && ret != AVERROR_INVALIDDATA);
 }
 
 void VideoDecoder::RememberPacket(const AVPacket* pkt) {
     const bool key = pkt->flags & AV_PKT_FLAG_KEY;
     if (key && m_replayOverflow)
-        ClearReplay();
+        ResetReplay();
     if (m_replayOverflow) return;
 
     // Where the second GOP starts, or the end if there's only one.
@@ -257,7 +255,7 @@ void VideoDecoder::RememberPacket(const AVPacket* pkt) {
     }
     AVPacket* ref = (m_replayBytes + pkt->size <= kMaxReplayBytes) ? av_packet_clone(pkt) : nullptr;
     if (!ref) {
-        ClearReplay();
+        ResetReplay();
         m_replayOverflow = true;
         return;
     }
@@ -265,7 +263,7 @@ void VideoDecoder::RememberPacket(const AVPacket* pkt) {
     m_replayBytes += pkt->size;
 }
 
-void VideoDecoder::ClearReplay() {
+void VideoDecoder::ResetReplay() {
     for (AVPacket* p : m_replay) av_packet_free(&p);
     m_replay.clear();
     m_replayBytes = 0;
@@ -287,8 +285,8 @@ void VideoDecoder::SetFallbackReason(const char* reason) {
 
 int VideoDecoder::FallBackToSoftware() {
     PROFILE_SCOPE();
-    SetFallbackReason(DownloadFailed() ? "Getting a frame from the GPU failed."
-                                       : "The GPU failed to decode this video.");
+    SetFallbackReason(SwitchPending() ? "Getting a frame from the GPU failed."
+                                      : "The GPU failed to decode this video.");
     LOG_WARN("Switching to software decoding: %s", FallbackReason());
 
     // Resume after the last frame handed out, or at the first one that couldn't
@@ -304,7 +302,7 @@ int VideoDecoder::FallBackToSoftware() {
     packets.swap(m_replay);
     const bool incomplete = m_replayOverflow;
     const bool draining = m_draining;
-    ClearReplay();
+    ResetReplay();
     m_skipToKeyframe = incomplete;
     m_lastPts = AV_NOPTS_VALUE;
     m_lastStep = 0;
@@ -401,7 +399,7 @@ int VideoDecoder::SendPacket(AVPacket* pkt, bool frameUnneeded) {
                 return FallBackToSoftware();
             }
         }
-        int ret = DownloadFailed() ? 0 : SendToCodec(pkt);
+        int ret = SwitchPending() ? 0 : SendToCodec(pkt);
         return IsHardwareFailure(ret) ? FallBackToSoftware() : ret;
     }
     if (m_skipToKeyframe && pkt) {
@@ -423,7 +421,7 @@ void VideoDecoder::FinishFrame(AVFrame* frame) {
         if (m_lastPts != AV_NOPTS_VALUE) m_lastStep = frame->pts - m_lastPts;
         m_lastPts = frame->pts;
     }
-    // Hardware frames can only be cropped once they are downloaded.
+    // Hardware frames are cropped in Download or WaitDecoded.
     if (!frame->hw_frames_ctx)
         ApplyContainerCrop(frame);
 }
@@ -431,8 +429,8 @@ void VideoDecoder::FinishFrame(AVFrame* frame) {
 int VideoDecoder::ReceiveFrame(AVFrame* frame) {
     PROFILE_SCOPE();
     if (!m_codecCtx) return AVERROR(EINVAL);
-    if (m_hardware && (m_pending.empty() || DownloadFailed())) {
-        int ret = DownloadFailed() ? 0 : ReceiveFromCodec(frame);
+    if (m_hardware && (m_pending.empty() || SwitchPending())) {
+        int ret = SwitchPending() ? 0 : ReceiveFromCodec(frame);
         if (!IsHardwareFailure(ret)) return ret;
         ret = FallBackToSoftware();
         if (ret < 0) return ret;
@@ -449,7 +447,7 @@ int VideoDecoder::ReceiveFrame(AVFrame* frame) {
 bool VideoDecoder::Download(AVFrame* frame) {
     if (!frame->hw_frames_ctx) return true;
     PROFILE_SCOPE();
-    if (ComesAgain()) return false;
+    if (FrameFailed()) return false;
 
     const auto* hw = reinterpret_cast<const AVHWFramesContext*>(frame->hw_frames_ctx->data);
     AVFrame* sw = av_frame_alloc();
@@ -458,7 +456,7 @@ bool VideoDecoder::Download(AVFrame* frame) {
     if (!HWDecode::WaitDecoded(frame)) {
         av_frame_free(&sw);
         SetFallbackReason("The GPU failed to decode this video.");
-        SetDownloadFailed(frame, "decoding it failed");
+        SetFrameFailed(frame, "decoding it failed");
         return false;
     }
     // The CPU can read the decoder's surfaces directly, and VideoToolbox makes
@@ -506,7 +504,7 @@ bool VideoDecoder::Download(AVFrame* frame) {
 #endif
     if (ret < 0) {
         av_frame_free(&sw);
-        SetDownloadFailed(frame, ff::ErrorString(ret).c_str());
+        SetFrameFailed(frame, ff::ErrorString(ret).c_str());
         return false;
     }
 
@@ -519,26 +517,24 @@ bool VideoDecoder::Download(AVFrame* frame) {
     return true;
 }
 
-void VideoDecoder::SetDownloadFailed(const AVFrame* frame, const char* error) {
-    if (DownloadFailed()) return;
+void VideoDecoder::SetFrameFailed(const AVFrame* frame, const char* error) {
+    if (FrameFailed()) return;
     LOG_WARN("Getting a frame from the GPU failed: %s", error);
     m_failedPts.store(frame->pts, std::memory_order_relaxed);
-    m_restarting.store(true, std::memory_order_release);
-    m_downloadFailed.store(true, std::memory_order_release);
+    m_frameFailed.store(true, std::memory_order_release);
 }
 
 bool VideoDecoder::CanDrawDirectly(AVFrame* frame) const {
-    return !ComesAgain() && !(m_cropTop | m_cropLeft) && HWDecode::CanDrawDirectly(frame);
+    return !FrameFailed() && HWDecode::CanDrawDirectly(frame);
 }
 
 bool VideoDecoder::WaitDecoded(AVFrame* frame) {
-    if (ComesAgain()) return false;
+    if (FrameFailed()) return false;
     if (!HWDecode::WaitDecoded(frame)) {
-        SetDownloadFailed(frame, "the GPU was reset or removed");
+        SetFrameFailed(frame, "the GPU was reset or removed");
         return false;
     }
-    frame->width -= static_cast<int>(m_cropRight);
-    frame->height -= static_cast<int>(m_cropBottom);
+    ApplyContainerCrop(frame);
     return true;
 }
 
@@ -548,16 +544,19 @@ void VideoDecoder::ApplyContainerCrop(AVFrame* frame) {
     frame->crop_bottom += m_cropBottom;
     frame->crop_left   += m_cropLeft;
     frame->crop_right  += m_cropRight;
-    av_frame_apply_cropping(frame, 0);
+    // Frames on the GPU keep their size, and the video pass leaves out the rest. For
+    // others, FFmpeg would crop less at the left to keep the planes aligned.
+    if (!frame->hw_frames_ctx)
+        av_frame_apply_cropping(frame, AV_FRAME_CROP_UNALIGNED);
 }
 
 void VideoDecoder::Flush() {
     m_lastPts = AV_NOPTS_VALUE;
     m_lastStep = 0;
     m_started = false;
-    ClearReplay();
+    ResetReplay();
     ClearPending();
-    if (m_hardware && DownloadFailed())
+    if (SwitchPending())
         FallBackToSoftware();
     else if (m_codecCtx) {
         avcodec_flush_buffers(m_codecCtx);
@@ -570,9 +569,6 @@ void VideoDecoder::Flush() {
             }
         }
     }
-    // Leftover hardware frames can still have failed after a fallback.
-    m_downloadFailed.store(false, std::memory_order_relaxed);
-    m_restarting.store(false, std::memory_order_relaxed);
 }
 
 void VideoDecoder::DrainAtEOF(AVFrame* tmp, const std::function<bool(AVFrame*)>& onFrame) {

@@ -187,6 +187,9 @@ bool CanDrawDirectly(AVFrame* frame) {
     void* renderDevice = s_renderDevice.load(std::memory_order_relaxed);
     if (!renderDevice || !frame->hw_frames_ctx || frame->format != kPixelFormat)
         return false;
+    // Only container cropping can be left to the video pass, and that's added later.
+    if (frame->crop_left | frame->crop_right | frame->crop_top | frame->crop_bottom)
+        return false;
 #ifdef _WIN32
     const auto* frames = reinterpret_cast<const AVHWFramesContext*>(frame->hw_frames_ctx->data);
     if (frames->sw_format != AV_PIX_FMT_NV12 && frames->sw_format != AV_PIX_FMT_P010)
@@ -197,10 +200,8 @@ bool CanDrawDirectly(AVFrame* frame) {
         return false;
     const auto* d3d = reinterpret_cast<const AVD3D12VAFrame*>(frame->data[0]);
     const D3D12_RESOURCE_DESC desc = d3d->texture->GetDesc();
-    // The video pass can leave out the right and bottom, but nothing else.
-    return desc.DepthOrArraySize == 1 && desc.Width >= static_cast<UINT64>(frame->width) &&
-           desc.Height >= static_cast<UINT>(frame->height) &&
-           !(frame->crop_left | frame->crop_right | frame->crop_top | frame->crop_bottom);
+    return desc.DepthOrArraySize == 1 && desc.Width == static_cast<UINT64>(frame->width) &&
+           desc.Height == static_cast<UINT>(frame->height);
 #elif defined(__APPLE__)
     if (!WaitDecoded(frame))
         return false;
@@ -218,9 +219,8 @@ bool CanDrawDirectly(AVFrame* frame) {
     // The picture must start at the surface's first pixel.
     size_t left = 0, top = 0;
     CVPixelBufferGetExtendedPixels(pixels, &left, nullptr, &top, nullptr);
-    return !(left | top) && CVPixelBufferGetWidth(pixels) >= static_cast<size_t>(frame->width) &&
-           CVPixelBufferGetHeight(pixels) >= static_cast<size_t>(frame->height) &&
-           !(frame->crop_left | frame->crop_right | frame->crop_top | frame->crop_bottom);
+    return !(left | top) && CVPixelBufferGetWidth(pixels) == static_cast<size_t>(frame->width) &&
+           CVPixelBufferGetHeight(pixels) == static_cast<size_t>(frame->height);
 #else
     return false;
 #endif

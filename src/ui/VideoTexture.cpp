@@ -82,17 +82,14 @@ bool VideoTexture::Import(SDL_GPUDevice* device, const VideoFrame& frame) {
     constexpr const char* kTextureProperty = "SDL.gpu.texture.create.d3d12.texture";
     constexpr const char* kPlaneProperty = "SDL.gpu.texture.create.d3d12.plane";
     ID3D12Resource* native = reinterpret_cast<AVD3D12VAFrame*>(frame.yuvFrame->data[0])->texture;
-    const D3D12_RESOURCE_DESC desc = native->GetDesc();
-    const int texW = static_cast<int>(desc.Width);
-    const int texH = static_cast<int>(desc.Height);
 #else
     constexpr const char* kTextureProperty = "SDL.gpu.texture.create.metal.iosurface";
     constexpr const char* kPlaneProperty = "SDL.gpu.texture.create.metal.plane";
-    auto* pixels = reinterpret_cast<CVPixelBufferRef>(frame.yuvFrame->data[3]);
-    IOSurfaceRef native = CVPixelBufferGetIOSurface(pixels);
-    const int texW = static_cast<int>(CVPixelBufferGetWidth(pixels));
-    const int texH = static_cast<int>(CVPixelBufferGetHeight(pixels));
+    IOSurfaceRef native =
+        CVPixelBufferGetIOSurface(reinterpret_cast<CVPixelBufferRef>(frame.yuvFrame->data[3]));
 #endif
+    const int texW = frame.yuvFrame->width;
+    const int texH = frame.yuvFrame->height;
     const bool wide = (frame.yuv.bytesPerSample == 2);
     SDL_GPUTexture* textures[2] = {};
     for (int i = 0; i < 2; i++) {
@@ -135,6 +132,8 @@ bool VideoTexture::Import(SDL_GPUDevice* device, const VideoFrame& frame) {
     SetSource(frame, 2);
     m_source.textureWidth = texW;
     m_source.textureHeight = texH;
+    m_source.left = static_cast<int>(frame.yuvFrame->crop_left);
+    m_source.top = static_cast<int>(frame.yuvFrame->crop_top);
     return true;
 #else
     (void)device;
@@ -173,10 +172,8 @@ void VideoTexture::RetireImported(SDL_GPUDevice* device, bool wait) {
 void VideoTexture::SetSource(const VideoFrame& frame, int planes) {
     for (int i = 0; i < planes; i++)
         m_source.planes[i] = m_planes[i].texture;
-    m_source.width = frame.width;
-    m_source.height = frame.height;
-    m_source.textureWidth = frame.width;
-    m_source.textureHeight = frame.height;
+    m_source.width = m_source.textureWidth = frame.width;
+    m_source.height = m_source.textureHeight = frame.height;
     m_source.isYUV = frame.IsYUV();
     m_source.yuv = frame.yuv;
     m_source.peakNits = (frame.peakNits > 0.0f) ? frame.peakNits : VideoFrame::kDefaultPeakNits;
@@ -204,6 +201,9 @@ bool VideoTexture::Upload(SDL_GPUDevice* device, const VideoFrame& frame) {
             av_frame_free(&downloaded);
             return false;
         }
+        downloaded->crop_left = planes->crop_left;
+        downloaded->crop_top = planes->crop_top;
+        av_frame_apply_cropping(downloaded, AV_FRAME_CROP_UNALIGNED);
         planes = downloaded;
     }
     struct FreeOnReturn {

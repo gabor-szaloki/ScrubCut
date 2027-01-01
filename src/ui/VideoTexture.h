@@ -12,9 +12,12 @@ struct VideoSource {
     SDL_GPUTexture* planes[3] = {};  // [0] only for RGB; Y+UV or Y,U,V for YUV
     int width = 0;
     int height = 0;
-    // Size of planes[0] if it's larger: then only its top left part is the picture.
+    // Size of planes[0], and where in it the picture starts. Differs from the
+    // picture's only for cropped frames in the decoder's own textures.
     int textureWidth = 0;
     int textureHeight = 0;
+    int left = 0;
+    int top = 0;
     bool isYUV = false;
     YUVLayout yuv;  // valid when isYUV
     float peakNits = VideoFrame::kDefaultPeakNits;

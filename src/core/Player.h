@@ -200,11 +200,9 @@ private:
     std::mutex m_stagedFrameMutex;
 
     // Seek to targetSec, then synchronously decode forward to the target frame.
-    // Flushes decoder. Pipeline must be parked. clearCache=false keeps the
-    // step cache — for the resync paths, which re-seek to the frame already
-    // displayed (inside the window), not to a new position.
+    // Flushes decoder. Pipeline must be parked.
     // `skipUnneeded`: don't decode frames before the target that no other refers to.
-    bool SyncSeekAndDecode(double targetSec, bool clearCache = true, bool skipUnneeded = true);
+    bool SyncSeekAndDecode(double targetSec, bool skipUnneeded = true);
 
     // The step cache: kCacheChunksBehind chunks of frames before the resting
     // playhead and one after it, regardless of keyframes. Every rest point (pause,
@@ -356,10 +354,6 @@ private:
     std::atomic<uint64_t> m_pipelineFlushGen{0};
     // Flush generation whose decoder was drained at EOF: no more frames will come.
     std::atomic<uint64_t> m_drainedGen{UINT64_MAX};
-
-    // True when stepping moved the displayed frame to where the main decoder
-    // can't go on from. Play() then re-seeks it first.
-    bool m_needsResync = false;
 
     // Currently displayed frame — keeps the buffer TryGetVideoFrame handed to
     // the renderer alive until the next frame replaces it. Main thread only.

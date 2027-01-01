@@ -52,10 +52,10 @@ On D3D12:
 
 On Metal:
 
-- `METAL_INTERNAL_DestroyTextureContainer` is the only place that destroys these textures.
-- VideoToolbox hands out finished frames, so there is no wait before drawing. It reuses a
-  surface once nobody marks it as in use (`IOSurfaceIncrementUseCount`). Holding on to the
-  surface or its `MTLTexture` doesn't prevent that.
+- As on D3D12, the app waits for the decoder (`HWDecode::WaitDecoded`) before drawing, as
+  with our FFmpeg patch frames are returned before they're decoded. It also keeps the
+  `AVFrame` until the GPU is done drawing: VideoToolbox reuses a surface once its pixel
+  buffer is released, even if the surface or its `MTLTexture` is still held.
 - Apple's GPUs take surfaces as shared textures, others only as managed ones. The latter
   wasn't tested, for lack of an Intel Mac.
 
@@ -79,9 +79,7 @@ When the vcpkg submodule gets a newer `sdl3` port:
 
    Metal:
    - `METAL_INTERNAL_CreateTexture`: if the surface property is set, create the texture
-     with `newTextureWithDescriptor:iosurface:plane:`, raise the surface's use count and
-     remember that in `MetalTexture`.
-   - `METAL_INTERNAL_DestroyTextureContainer`: lower it again.
+     with `newTextureWithDescriptor:iosurface:plane:`.
    - `METAL_CreateDevice`: set the device property in `renderer->props`.
 
 Then check that it works:

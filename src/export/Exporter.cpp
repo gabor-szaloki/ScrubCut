@@ -1409,6 +1409,7 @@ bool Exporter::ExportSegmentGIF(const std::string& inputPath,
     auto slotFor = [&](int64_t relPts) {
         return av_rescale_q_rnd(relPts, srcTimeBase, slotTb, AV_ROUND_UP);
     };
+    // Rounded up, so it always covers a whole interval.
     const int64_t outIntervalTs =
         static_cast<int64_t>(1.0 / srcSampleFps / av_q2d(srcTimeBase)) + 1;
     AVFrame* held = av_frame_alloc();  // newest source frame, not yet output
