@@ -10,7 +10,8 @@
 // FrameConverter::WrapYUV, consumed by VideoTexture (plane formats) and the
 // tone-map shader (everything else).
 struct YUVLayout {
-    int planes = 0;          // 3 = planar Y/U/V, 2 = Y + interleaved UV (NV12, P010)
+    int planes = 0;          // 3 = planar Y/U/V, 2 = Y + interleaved UV (NV12, P010),
+                             // 1 = packed Y U Y V (Y210): two pixels per texel
     int bytesPerSample = 1;  // 1 = 8-bit textures, 2 = 16-bit textures
     int log2ChromaW = 0;     // chroma subsampling
     int log2ChromaH = 0;

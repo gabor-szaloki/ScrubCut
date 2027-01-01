@@ -1,16 +1,19 @@
 # FFmpeg overlay port
 
-The `ffmpeg` port of the pinned vcpkg submodule (8.1.2) with two patches added.
+The `ffmpeg` port of the pinned vcpkg submodule (8.1.2) with four patches added.
 
 ## What differs
 
 - `1000-videotoolbox-no-opengl-surfaces.patch`
 - `1001-videotoolbox-several-frames-at-once.patch`
+- `1002-d3d12va-hevc-422-10bit.patch`
+- `1003-d3d12va-more-slices.patch`
 - Their lines in the `PATCHES` list of `portfile.cmake`
 
 Nothing else; `diff -r ../../vcpkg/ports/ffmpeg .` shows it. The patches don't depend on
-each other, and only change code that's compiled on macOS. The second one also declares a
-function in `libavcodec/videotoolbox.h`, which gets installed on Windows but isn't used.
+each other. The first two only change code that's compiled on macOS, the other two
+code that's compiled on Windows. The second one also declares a function in
+`libavcodec/videotoolbox.h`, which gets installed on Windows but isn't used.
 
 ## Why
 
@@ -41,6 +44,30 @@ NULL, so **every** user of VideoToolbox frames has to call it first; in ScrubCut
 - `VTTask` and `VTAsync` are reference counted, since frames can outlive the session, and
   callbacks can come after a frame was freed.
 
+### 1002: HEVC 4:2:2 10-bit on Windows
+
+Cameras and NVIDIA's encoder can record HEVC in 4:2:2 10-bit, which is slow to decode in
+software. Recent GPUs decode it, and D3D12 has a profile for it, but FFmpeg's D3D12 decoder
+only does 4:2:0, up to and including 9.1 and the master branch of January 2027. The patch:
+
+- offers D3D12 for this format, with the profile `HEVC_MAIN10_422`. If the driver doesn't
+  have it, opening the decoder fails and the app decodes in software;
+- passes the driver the range extension parameters (`DXVA_PicParams_HEVC_RangeExt`) that
+  this profile needs. Other profiles still get the shorter struct;
+- adds the format of the decoded pictures, `AV_PIX_FMT_Y210`, including copying them to
+  system memory. It's packed (Y0 U Y1 V, 16 bits each), so there's only one plane.
+
+It needs a Windows SDK that has the struct and the profile; 10.0.26100 does. 8-bit and
+12-bit 4:2:2, and 4:4:4, have profiles too, but aren't supported.
+
+### 1003: more slices on Windows
+
+Encoders can split a picture into any number of slices, and some limit their size so that
+each fits into a network packet. FFmpeg's D3D12 decoder passes on at most 32 per picture for
+H.264 and 256 for HEVC, and leaves out the others without reporting an error, so the rest of
+the picture stays black until the next keyframe. The patch raises the limit for H.264 to
+4096. Above the limits, decoding now fails, and the app goes on in software.
+
 ## Upgrading FFmpeg
 
 When the vcpkg submodule gets a newer `ffmpeg` port:
@@ -49,7 +76,10 @@ When the vcpkg submodule gets a newer `ffmpeg` port:
    `kCVPixelBufferIOSurfaceOpenGLTextureCompatibilityKey` on macOS, or has an option for it,
    drop the first patch (and use the option). If `VTDecompressionSessionDecodeFrame` is
    called with `kVTDecodeFrame_EnableAsynchronousDecompression`, FFmpeg may have its own way
-   to do what the second one does. Without patches, delete this folder.
+   to do what the second one does. If `libavcodec/d3d12va_hevc.c` mentions `RangeExt` or
+   `422`, drop the third, and check that frames are still `AV_PIX_FMT_Y210`. The fourth is needed
+   as long as `d3d12va_h264.c` uses `MAX_SLICES` from `h264dec.h`. Without patches, delete
+   this folder.
 2. Otherwise replace everything here except this file and the patches with the new port, and
    add the patches to `PATCHES` again.
 3. If the first doesn't apply, redo it: remove the `CFDictionarySetValue` call for that key
@@ -59,7 +89,13 @@ When the vcpkg submodule gets a newer `ffmpeg` port:
    `ref->pixbuf` is used; waiting for the frames in `videotoolbox_stop`; the branch for
    `sourceFrameRefCon` in the callback; `videotoolbox_session_decode_frame_async`, and its
    call in `ff_videotoolbox_common_end_frame`. The build fails without the wait function.
-5. On a Mac, check the first one: `nm -u ScrubCut | grep OpenGLTextureCompatibility` prints
+5. If the third doesn't apply, the parts to put back are: `AV_PIX_FMT_D3D12` for
+   `AV_PIX_FMT_YUV422P10` in `get_format` of `hevcdec.c`; `sw_format` in
+   `ff_d3d12va_common_frame_params`; the profile and parameters in `d3d12va_hevc.c`; Y210 in
+   `supported_formats` and `d3d12va_transfer_data` of `hwcontext_d3d12va.c`. Check it on a GPU
+   that supports the format: the tooltip in the Media menu must say hardware decoding, and
+   the picture must look the same as with Off, and with `-copyframes`.
+6. On a Mac, check the first one: `nm -u ScrubCut | grep OpenGLTextureCompatibility` prints
    nothing. For the second, play a 4K HEVC file at 8x: a M4 keeps up, but gets to about 60%
    without the patch. Also compare the pictures with software decoding, and check that a
    failure in the middle (have the callback report one) doesn't skip or repeat frames.

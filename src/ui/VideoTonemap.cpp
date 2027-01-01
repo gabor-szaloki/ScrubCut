@@ -16,7 +16,7 @@ struct TonemapParams {
     int32_t outputMode;  // 0 = SDR tone-map, 1 = HDR passthrough
     float headroom;      // display headroom in SDR-white units
     float whiteNits;     // content nits shown at SDR white (passthrough only)
-    int32_t input;       // 0 = RGB, 1 = planar YUV, 2 = Y + interleaved UV
+    int32_t input;       // 0 = RGB, 1 = planar YUV, 2 = Y + interleaved UV, 3 = packed YUYV
     float crop[4];       // picture uv -> texture uv: scale xy, offset zw
     float chroma[4];     // luma texture uv -> chroma texture uv, same order
     float chromaRange[4];  // chroma texture uv that is picture: min xy, max zw
@@ -207,7 +207,7 @@ void VideoTonemap::RecordRenderPass(SDL_GPUCommandBuffer* cmd, const VideoSource
     params.crop[2] = static_cast<float>(src.left) / texW;
     params.crop[3] = static_cast<float>(src.top) / texH;
     if (src.isYUV) {
-        params.input = (src.yuv.planes == 2) ? 2 : 1;
+        params.input = (src.yuv.planes == 1) ? 3 : (src.yuv.planes == 2) ? 2 : 1;
         ChromaMapping(src.textureWidth, src.yuv.log2ChromaW, src.yuv.chromaPosX,
                       params.chroma[0], params.chroma[2]);
         ChromaMapping(src.textureHeight, src.yuv.log2ChromaH, src.yuv.chromaPosY,

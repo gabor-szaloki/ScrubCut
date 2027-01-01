@@ -1,0 +1,48 @@
+diff --git a/libavcodec/d3d12va_h264.c b/libavcodec/d3d12va_h264.c
+index dec9344..de9e13a 100644
+--- a/libavcodec/d3d12va_h264.c
++++ b/libavcodec/d3d12va_h264.c
+@@ -31,11 +31,14 @@
+ #include "libavutil/hwcontext_d3d12va_internal.h"
+ #include <dxva.h>
+ 
++// MAX_SLICES is for the software decoder
++#define MAX_HW_SLICES 4096
++
+ typedef struct H264DecodePictureContext {
+     DXVA_PicParams_H264   pp;
+     DXVA_Qmatrix_H264     qm;
+     unsigned              slice_count;
+-    DXVA_Slice_H264_Short slice_short[MAX_SLICES];
++    DXVA_Slice_H264_Short slice_short[MAX_HW_SLICES];
+     const uint8_t         *bitstream;
+     unsigned              bitstream_size;
+ } H264DecodePictureContext;
+@@ -84,8 +87,10 @@ static int d3d12va_h264_decode_slice(AVCodecContext *avctx, const uint8_t *buffe
+     const H264Picture        *current_picture = h->cur_pic_ptr;
+     H264DecodePictureContext *ctx_pic         = current_picture->hwaccel_picture_private;
+ 
+-    if (ctx_pic->slice_count >= MAX_SLICES)
++    if (ctx_pic->slice_count >= MAX_HW_SLICES) {
++        ctx_pic->bitstream_size = 0; // makes end_frame fail, as this error gets ignored
+         return AVERROR(ERANGE);
++    }
+ 
+     if (!ctx_pic->bitstream)
+         ctx_pic->bitstream = buffer;
+diff --git a/libavcodec/d3d12va_hevc.c b/libavcodec/d3d12va_hevc.c
+index e72d49b..33ed7d7 100644
+--- a/libavcodec/d3d12va_hevc.c
++++ b/libavcodec/d3d12va_hevc.c
+@@ -83,8 +83,10 @@ static int d3d12va_hevc_decode_slice(AVCodecContext *avctx, const uint8_t *buffe
+     HEVCDecodePictureContext *ctx_pic         = current_picture->hwaccel_picture_private;
+     unsigned position;
+ 
+-    if (ctx_pic->slice_count >= MAX_SLICES)
++    if (ctx_pic->slice_count >= MAX_SLICES) {
++        ctx_pic->bitstream_size = 0; // makes end_frame fail, as this error gets ignored
+         return AVERROR(ERANGE);
++    }
+ 
+     if (!ctx_pic->bitstream)
+         ctx_pic->bitstream = buffer;

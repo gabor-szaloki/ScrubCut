@@ -546,8 +546,13 @@ void VideoDecoder::ApplyContainerCrop(AVFrame* frame) {
     frame->crop_right  += m_cropRight;
     // Frames on the GPU keep their size, and the video pass leaves out the rest. For
     // others, FFmpeg would crop less at the left to keep the planes aligned.
-    if (!frame->hw_frames_ctx)
-        av_frame_apply_cropping(frame, AV_FRAME_CROP_UNALIGNED);
+    if (frame->hw_frames_ctx) return;
+    // Packed frames can only start at every other pixel, so be one off.
+    if (frame->format == AV_PIX_FMT_Y210 && (frame->crop_left & 1)) {
+        frame->crop_left--;
+        frame->crop_right++;
+    }
+    av_frame_apply_cropping(frame, AV_FRAME_CROP_UNALIGNED);
 }
 
 void VideoDecoder::Flush() {

@@ -1,0 +1,208 @@
+diff --git a/libavcodec/d3d12va_decode.c b/libavcodec/d3d12va_decode.c
+index 4e714ef..d6ec0c8 100644
+--- a/libavcodec/d3d12va_decode.c
++++ b/libavcodec/d3d12va_decode.c
+@@ -379,7 +379,11 @@ int ff_d3d12va_common_frame_params(AVCodecContext *avctx, AVBufferRef *hw_frames
+     AVHWFramesContext *frames_ctx = (AVHWFramesContext *)hw_frames_ctx->data;
+ 
+     frames_ctx->format    = AV_PIX_FMT_D3D12;
+-    frames_ctx->sw_format = avctx->sw_pix_fmt == AV_PIX_FMT_YUV420P10 ? AV_PIX_FMT_P010 : AV_PIX_FMT_NV12;
++    switch (avctx->sw_pix_fmt) {
++    case AV_PIX_FMT_YUV420P10: frames_ctx->sw_format = AV_PIX_FMT_P010; break;
++    case AV_PIX_FMT_YUV422P10: frames_ctx->sw_format = AV_PIX_FMT_Y210; break;
++    default:                   frames_ctx->sw_format = AV_PIX_FMT_NV12; break;
++    }
+     frames_ctx->width     = avctx->width;
+     frames_ctx->height    = avctx->height;
+ 
+diff --git a/libavcodec/d3d12va_hevc.c b/libavcodec/d3d12va_hevc.c
+index e72d49b..0f52a3f 100644
+--- a/libavcodec/d3d12va_hevc.c
++++ b/libavcodec/d3d12va_hevc.c
+@@ -33,7 +33,8 @@
+ #define MAX_SLICES 256
+ 
+ typedef struct HEVCDecodePictureContext {
+-    DXVA_PicParams_HEVC    pp;
++    // The range extension fields are only passed on for range extension profiles
++    DXVA_PicParams_HEVC_RangeExt pp;
+     DXVA_Qmatrix_HEVC      qm;
+     unsigned               slice_count;
+     DXVA_Slice_HEVC_Short  slice_short[MAX_SLICES];
+@@ -49,6 +50,39 @@ static void fill_slice_short(DXVA_Slice_HEVC_Short *slice, unsigned position, un
+     slice->wBadSliceChopping     = 0;
+ }
+ 
++static int is_range_extension(const D3D12VADecodeContext *ctx)
++{
++    return IsEqualGUID(&ctx->cfg.DecodeProfile, &D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN10_422);
++}
++
++static void fill_range_extension(const HEVCContext *h, DXVA_PicParams_HEVC_RangeExt *pp)
++{
++    const HEVCPPS *pps = h->pps;
++    const HEVCSPS *sps = pps->sps;
++
++    pp->transform_skip_rotation_enabled_flag      = sps->transform_skip_rotation_enabled;
++    pp->transform_skip_context_enabled_flag       = sps->transform_skip_context_enabled;
++    pp->implicit_rdpcm_enabled_flag               = sps->implicit_rdpcm_enabled;
++    pp->explicit_rdpcm_enabled_flag               = sps->explicit_rdpcm_enabled;
++    pp->extended_precision_processing_flag        = sps->extended_precision_processing;
++    pp->intra_smoothing_disabled_flag             = sps->intra_smoothing_disabled;
++    pp->persistent_rice_adaptation_enabled_flag   = sps->persistent_rice_adaptation_enabled;
++    pp->high_precision_offsets_enabled_flag       = sps->high_precision_offsets_enabled;
++    pp->cabac_bypass_alignment_enabled_flag       = sps->cabac_bypass_alignment_enabled;
++    pp->cross_component_prediction_enabled_flag   = pps->cross_component_prediction_enabled_flag;
++    pp->chroma_qp_offset_list_enabled_flag        = pps->chroma_qp_offset_list_enabled_flag;
++
++    pp->diff_cu_chroma_qp_offset_depth            = pps->diff_cu_chroma_qp_offset_depth;
++    pp->log2_sao_offset_scale_luma                = pps->log2_sao_offset_scale_luma;
++    pp->log2_sao_offset_scale_chroma              = pps->log2_sao_offset_scale_chroma;
++    pp->log2_max_transform_skip_block_size_minus2 = pps->log2_max_transform_skip_block_size - 2;
++    pp->chroma_qp_offset_list_len_minus1          = pps->chroma_qp_offset_list_len_minus1;
++    for (int i = 0; i < FF_ARRAY_ELEMS(pp->cb_qp_offset_list); i++) {
++        pp->cb_qp_offset_list[i] = pps->cb_qp_offset_list[i];
++        pp->cr_qp_offset_list[i] = pps->cr_qp_offset_list[i];
++    }
++}
++
+ static int d3d12va_hevc_start_frame(AVCodecContext *avctx,
+                                     av_unused const AVBufferRef *buffer_ref,
+                                     av_unused const uint8_t *buffer,
+@@ -65,7 +99,10 @@ static int d3d12va_hevc_start_frame(AVCodecContext *avctx,
+ 
+     ctx->used_mask = 0;
+ 
+-    ff_dxva2_hevc_fill_picture_parameters(avctx, (AVDXVAContext *)ctx, &ctx_pic->pp);
++    memset(&ctx_pic->pp, 0, sizeof(ctx_pic->pp));
++    ff_dxva2_hevc_fill_picture_parameters(avctx, (AVDXVAContext *)ctx, &ctx_pic->pp.params);
++    if (is_range_extension(ctx))
++        fill_range_extension(h, &ctx_pic->pp);
+ 
+     ff_dxva2_hevc_fill_scaling_lists(avctx, (AVDXVAContext *)ctx, &ctx_pic->qm);
+ 
+@@ -154,12 +191,14 @@ static int d3d12va_hevc_end_frame(AVCodecContext *avctx)
+     HEVCContext              *h       = avctx->priv_data;
+     HEVCDecodePictureContext *ctx_pic = h->cur_frame->hwaccel_picture_private;
+ 
+-    int scale = ctx_pic->pp.dwCodingParamToolFlags & 1;
++    int scale = ctx_pic->pp.params.dwCodingParamToolFlags & 1;
++    unsigned pp_size = is_range_extension(D3D12VA_DECODE_CONTEXT(avctx)) ? sizeof(ctx_pic->pp)
++                                                                         : sizeof(ctx_pic->pp.params);
+ 
+     if (ctx_pic->slice_count <= 0 || ctx_pic->bitstream_size <= 0)
+         return -1;
+ 
+-    return ff_d3d12va_common_end_frame(avctx, h->cur_frame->f, &ctx_pic->pp, sizeof(ctx_pic->pp),
++    return ff_d3d12va_common_end_frame(avctx, h->cur_frame->f, &ctx_pic->pp, pp_size,
+                scale ? &ctx_pic->qm : NULL, scale ? sizeof(ctx_pic->qm) : 0, update_input_arguments);
+ }
+ 
+@@ -187,6 +226,8 @@ static av_cold int d3d12va_hevc_decode_init(AVCodecContext *avctx)
+         ctx->cfg.DecodeProfile = D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN;
+         break;
+     };
++    if (avctx->sw_pix_fmt == AV_PIX_FMT_YUV422P10)
++        ctx->cfg.DecodeProfile = D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN10_422;
+ 
+     ctx->max_num_ref = FF_ARRAY_ELEMS(pp.RefPicList) + 1;
+ 
+diff --git a/libavcodec/hevc/hevcdec.c b/libavcodec/hevc/hevcdec.c
+index ae5f0fe..378fe2e 100644
+--- a/libavcodec/hevc/hevcdec.c
++++ b/libavcodec/hevc/hevcdec.c
+@@ -666,6 +666,10 @@ static enum AVPixelFormat get_format(HEVCContext *s, const HEVCSPS *sps)
+         break;
+     case AV_PIX_FMT_YUV422P:
+     case AV_PIX_FMT_YUV422P10LE:
++#if CONFIG_HEVC_D3D12VA_HWACCEL
++        if (sps->pix_fmt == AV_PIX_FMT_YUV422P10)
++            *fmt++ = AV_PIX_FMT_D3D12;
++#endif
+ #if CONFIG_HEVC_VAAPI_HWACCEL
+        *fmt++ = AV_PIX_FMT_VAAPI;
+ #endif
+diff --git a/libavutil/hwcontext_d3d12va.c b/libavutil/hwcontext_d3d12va.c
+index 164f15a..84246a9 100644
+--- a/libavutil/hwcontext_d3d12va.c
++++ b/libavutil/hwcontext_d3d12va.c
+@@ -70,8 +70,15 @@ static const struct {
+ } supported_formats[] = {
+     { DXGI_FORMAT_NV12, AV_PIX_FMT_NV12 },
+     { DXGI_FORMAT_P010, AV_PIX_FMT_P010 },
++    { DXGI_FORMAT_Y210, AV_PIX_FMT_Y210 },
+ };
+ 
++// Bytes per pixel in a row of the first plane. Y210 only has that one.
++static int d3d12va_luma_step(DXGI_FORMAT format)
++{
++    return format == DXGI_FORMAT_Y210 ? 4 : format == DXGI_FORMAT_P010 ? 2 : 1;
++}
++
+ static void d3d12va_default_lock(void *ctx)
+ {
+     WaitForSingleObjectEx(ctx, INFINITE, FALSE);
+@@ -144,7 +151,7 @@ static int d3d12va_create_helper_objects(AVHWFramesContext *ctx)
+         .NodeMask = 0,
+     };
+ 
+-    s->luma_component_size = FFALIGN(ctx->width * (frames_hwctx->format == DXGI_FORMAT_P010 ? 2 : 1),
++    s->luma_component_size = FFALIGN(ctx->width * d3d12va_luma_step(frames_hwctx->format),
+                                      D3D12_TEXTURE_DATA_PITCH_ALIGNMENT) * ctx->height;
+ 
+     DX_CHECK(ID3D12Device_CreateFence(device_hwctx->device, 0, D3D12_FENCE_FLAG_NONE,
+@@ -442,6 +449,7 @@ static int d3d12va_transfer_data(AVHWFramesContext *ctx, AVFrame *dst,
+ 
+     int ret;
+     int download = src->format == AV_PIX_FMT_D3D12;
++    int packed = frames_hwctx->format == DXGI_FORMAT_Y210;
+     const AVFrame *frame = download ? src : dst;
+     const AVFrame *other = download ? dst : src;
+ 
+@@ -490,7 +498,7 @@ static int d3d12va_transfer_data(AVHWFramesContext *ctx, AVFrame *dst,
+     }
+ 
+     for (int i = 0; i < 4; i++)
+-        linesizes[i] = FFALIGN(frame->width * (frames_hwctx->format == DXGI_FORMAT_P010 ? 2 : 1),
++        linesizes[i] = FFALIGN(frame->width * d3d12va_luma_step(frames_hwctx->format),
+                                D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+ 
+     staging_y_location = (D3D12_TEXTURE_COPY_LOCATION) {
+@@ -498,7 +506,8 @@ static int d3d12va_transfer_data(AVHWFramesContext *ctx, AVFrame *dst,
+         .PlacedFootprint = {
+             .Offset = 0,
+             .Footprint = {
+-                .Format   = frames_hwctx->format == DXGI_FORMAT_P010 ?
++                .Format   = packed ? DXGI_FORMAT_Y210 :
++                            frames_hwctx->format == DXGI_FORMAT_P010 ?
+                                                     DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM,
+                 .Width    = ctx->width,
+                 .Height   = ctx->height,
+@@ -544,9 +553,10 @@ static int d3d12va_transfer_data(AVHWFramesContext *ctx, AVFrame *dst,
+                                                     &staging_y_location, 0, 0, 0,
+                                                     &texture_y_location, NULL);
+ 
+-        ID3D12GraphicsCommandList_CopyTextureRegion(s->command_list,
+-                                                    &staging_uv_location, 0, 0, 0,
+-                                                    &texture_uv_location, NULL);
++        if (!packed)
++            ID3D12GraphicsCommandList_CopyTextureRegion(s->command_list,
++                                                        &staging_uv_location, 0, 0, 0,
++                                                        &texture_uv_location, NULL);
+ 
+         barrier.Transition.StateBefore = barrier.Transition.StateAfter;
+         barrier.Transition.StateAfter  = D3D12_RESOURCE_STATE_COMMON;
+@@ -594,9 +604,10 @@ static int d3d12va_transfer_data(AVHWFramesContext *ctx, AVFrame *dst,
+                                                     &texture_y_location, 0, 0, 0,
+                                                     &staging_y_location, NULL);
+ 
+-        ID3D12GraphicsCommandList_CopyTextureRegion(s->command_list,
+-                                                    &texture_uv_location, 0, 0, 0,
+-                                                    &staging_uv_location, NULL);
++        if (!packed)
++            ID3D12GraphicsCommandList_CopyTextureRegion(s->command_list,
++                                                        &texture_uv_location, 0, 0, 0,
++                                                        &staging_uv_location, NULL);
+ 
+         barrier.Transition.StateBefore = barrier.Transition.StateAfter;
+         barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;

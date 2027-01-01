@@ -4,7 +4,7 @@
 // Resource bindings follow the SDL_GPU HLSL convention for fragment shaders:
 // texture/sampler pairs in space2, uniform buffers in space3.
 
-// uTex0: RGB, or Y. uTex1: U, or interleaved UV. uTex2: V.
+// uTex0: RGB, Y, or packed YUYV. uTex1: U, or interleaved UV. uTex2: V.
 Texture2D uTex0 : register(t0, space2);
 Texture2D uTex1 : register(t1, space2);
 Texture2D uTex2 : register(t2, space2);
@@ -20,7 +20,7 @@ cbuffer TonemapParams : register(b0, space3) {
     int uOutputMode;  // 0 = SDR (tone-map to [0,1]), 1 = HDR passthrough
     float uHeadroom;  // display headroom in SDR-white units (>= 1), passthrough only
     float uWhiteNits; // content nits shown at SDR white, passthrough only
-    int uInput;       // 0 = RGB, 1 = planar Y/U/V, 2 = Y + interleaved UV
+    int uInput;       // 0 = RGB, 1 = planar Y/U/V, 2 = Y + interleaved UV, 3 = packed YUYV
     float4 uCrop;     // texture uv = picture uv * xy + zw (decoder textures can be larger)
     float4 uChroma;   // chroma uv = luma uv * xy + zw (subsampling and siting)
     float4 uChromaRange; // chroma uv inside the picture: min xy, max zw
@@ -184,6 +184,15 @@ float3 sampleSource(float2 uv) {
     if (uInput == 0)
         return t0.rgb;
     float4 yuv = float4(t0.r, t1.r, (uInput == 2) ? t1.g : t2, 1.0);
+    if (uInput == 3) {
+        // Each texel holds two pixels: Y0 U Y1 V.
+        float2 size;
+        uTex0.GetDimensions(size.x, size.y);
+        int2 pos = int2(uv * uChroma.xy * float2(size.x * 2.0, size.y));
+        float4 pair = uTex0.Load(int3(pos.x >> 1, pos.y, 0));
+        yuv.x = (pos.x & 1) ? pair.b : pair.r;
+        yuv.yz = uTex0.Sample(uSmp0, cuv).ga;
+    }
     return saturate(float3(dot(uToRGB[0], yuv), dot(uToRGB[1], yuv), dot(uToRGB[2], yuv)));
 }
 

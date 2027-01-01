@@ -38,7 +38,8 @@ static Uint32 AlignUp(Uint32 v, Uint32 a) { return (v + a - 1) / a * a; }
 bool VideoTexture::SupportsYUV(SDL_GPUDevice* device) {
     for (SDL_GPUTextureFormat f : {SDL_GPU_TEXTUREFORMAT_R8_UNORM, SDL_GPU_TEXTUREFORMAT_R8G8_UNORM,
                                    SDL_GPU_TEXTUREFORMAT_R16_UNORM,
-                                   SDL_GPU_TEXTUREFORMAT_R16G16_UNORM}) {
+                                   SDL_GPU_TEXTUREFORMAT_R16G16_UNORM,
+                                   SDL_GPU_TEXTUREFORMAT_R16G16B16A16_UNORM}) {
         if (!SDL_GPUTextureSupportsFormat(device, f, SDL_GPU_TEXTURETYPE_2D,
                                           SDL_GPU_TEXTUREUSAGE_SAMPLER))
             return false;
@@ -91,14 +92,19 @@ bool VideoTexture::Import(SDL_GPUDevice* device, const VideoFrame& frame) {
     const int texW = frame.yuvFrame->width;
     const int texH = frame.yuvFrame->height;
     const bool wide = (frame.yuv.bytesPerSample == 2);
+    const int count = frame.yuv.planes;  // 2, or 1 for packed
     SDL_GPUTexture* textures[2] = {};
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < count; i++) {
         SDL_GPUTextureCreateInfo texInfo = {};
         texInfo.type = SDL_GPU_TEXTURETYPE_2D;
         texInfo.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
         texInfo.layer_count_or_depth = 1;
         texInfo.num_levels = 1;
-        if (i == 0) {
+        if (count == 1) {
+            texInfo.format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_UNORM;
+            texInfo.width = static_cast<Uint32>(AV_CEIL_RSHIFT(texW, 1));
+            texInfo.height = static_cast<Uint32>(texH);
+        } else if (i == 0) {
             texInfo.format = wide ? SDL_GPU_TEXTUREFORMAT_R16_UNORM : SDL_GPU_TEXTUREFORMAT_R8_UNORM;
             texInfo.width = static_cast<Uint32>(texW);
             texInfo.height = static_cast<Uint32>(texH);
@@ -114,7 +120,7 @@ bool VideoTexture::Import(SDL_GPUDevice* device, const VideoFrame& frame) {
         textures[i] = SDL_CreateGPUTexture(device, &texInfo);
         SDL_DestroyProperties(texInfo.props);
     }
-    AVFrame* ref = (textures[0] && textures[1]) ? av_frame_clone(frame.yuvFrame) : nullptr;
+    AVFrame* ref = (textures[0] && (textures[1] || count == 1)) ? av_frame_clone(frame.yuvFrame) : nullptr;
     if (!ref) {
         LOG_WARN("VideoTexture: can't use the decoder's texture: %s", SDL_GetError());
         for (SDL_GPUTexture* t : textures)
@@ -129,7 +135,7 @@ bool VideoTexture::Import(SDL_GPUDevice* device, const VideoFrame& frame) {
     m_planes[0].texture = textures[0];
     m_planes[1].texture = textures[1];
     m_imported = ref;
-    SetSource(frame, 2);
+    SetSource(frame, count);
     m_source.textureWidth = texW;
     m_source.textureHeight = texH;
     m_source.left = static_cast<int>(frame.yuvFrame->crop_left);
@@ -241,6 +247,11 @@ bool VideoTexture::Upload(SDL_GPUDevice* device, const VideoFrame& frame) {
             c.width = (i == 0) ? frame.width : chromaW;
             c.height = (i == 0) ? frame.height : chromaH;
             c.texelBytes = static_cast<Uint32>(yuv.bytesPerSample * (interleaved ? 2 : 1));
+        }
+        if (count == 1) {
+            copies[0].format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_UNORM;
+            copies[0].width = chromaW;
+            copies[0].texelBytes = 8;
         }
     } else {
         // X2BGR10LE == R10G10B10A2_UNORM, both 4 bytes/pixel.
