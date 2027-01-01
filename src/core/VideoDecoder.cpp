@@ -200,7 +200,6 @@ bool VideoDecoder::LosesCropOffset(const AVCodecContext* ctx) {
 }
 
 bool VideoDecoder::BreaksReferences(const AVPacket* pkt) const {
-#ifdef _WIN32
     if (m_params->codec_id != AV_CODEC_ID_H264) return false;
     // Look for an IDR slice. NAL units follow either their length (MP4, MKV) or a
     // start code (TS), as the extradata tells.
@@ -221,10 +220,6 @@ bool VideoDecoder::BreaksReferences(const AVPacket* pkt) const {
             if (p[0] == 0 && p[1] == 0 && p[2] == 1 && (p[3] & 0x1f) == kNalIDR) return false;
     }
     return true;
-#else
-    (void)pkt;
-    return false;
-#endif
 }
 
 bool VideoDecoder::IsHardwareFailure(int ret) const {

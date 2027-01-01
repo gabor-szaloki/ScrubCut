@@ -96,10 +96,11 @@ private:
     // as big as the cropped picture, but the GPU decodes all of it, in 16x16 blocks.
     // NVIDIA's driver then removes the device, and with it all that the app draws.
     bool CropsTooMuch(const AVCodecContext* ctx);
-    // Whether FFmpeg's D3D12 decoder would get the pictures from here on wrong.
-    // An H.264 keyframe that isn't an IDR (open GOP) can follow pictures we never
-    // decoded. FFmpeg makes placeholders for those, but passes them to the GPU as
-    // the keyframe itself, which then predicts from the wrong picture.
+    // Whether hardware would get the pictures from here on wrong. An H.264 keyframe
+    // that isn't an IDR (open GOP) can follow pictures we never decoded. FFmpeg makes
+    // placeholders for those, but passes them to D3D12 as the keyframe itself, which
+    // then predicts from the wrong picture. VideoToolbox isn't told about them, and
+    // has shown wrong pictures after seeks too (it may still have older ones).
     bool BreaksReferences(const AVPacket* firstPacket) const;
     // Whether hardware decoding failed, as opposed to the stream being damaged.
     bool IsHardwareFailure(int ret) const;
