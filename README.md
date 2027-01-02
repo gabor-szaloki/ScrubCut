@@ -32,7 +32,7 @@ ScrubCut can serve as your basic go-to video player app — you can find most ba
 - **Audio tracks** -- switch between multiple embedded audio tracks
 - **Subtitles** -- show embedded subtitle tracks, or load an external subtitle file (SRT, ASS/SSA, WebVTT, SUB, SUP, VobSub IDX) via the menu or drag-and-drop; adjustable size and timing offset
 - **HDR support** -- HDR videos (PQ/HLG) play tone-mapped on SDR displays with a selectable operator, and at native brightness on HDR displays
-- **Hardware decoding** -- H.264, HEVC, VP9 and AV1 decode on the GPU where that's faster; can be forced on or off in the Media menu
+- **Hardware decoding** -- H.264, HEVC, VP9, AV1 and (on macOS) ProRes decode on the GPU where that's faster; can be forced on or off in the Media menu
 - **Input formats** -- MP4, MKV, MOV, AVI, WebM, WMV, FLV, MPG/MPEG, 3GP, TS, M4V, and animated GIF
 
 ## Setup

@@ -81,6 +81,7 @@ bool HasDecoder(AVCodecID codec) {
         case AV_CODEC_ID_HEVC: type = kCMVideoCodecType_HEVC; break;
         case AV_CODEC_ID_VP9:  type = kCMVideoCodecType_VP9; break;
         case AV_CODEC_ID_AV1:  type = kCMVideoCodecType_AV1; break;
+        case AV_CODEC_ID_PRORES: type = kCMVideoCodecType_AppleProRes422; break;
         default: return false;
     }
     // VP9 is only reported once it's registered.
@@ -91,6 +92,34 @@ bool HasDecoder(AVCodecID codec) {
     (void)codec;
     return true;
 #endif
+}
+
+// GPUs decode 4:2:0 in 8 or 10 bits, and some HEVC in 4:2:2 10-bit (on Windows with
+// our FFmpeg patch). Apple's also do 4:2:2 and 4:4:4 in H.264 and HEVC, and ProRes.
+// Where one can't, as with 10-bit H.264 on most PCs or interlaced 4:2:2 on Macs,
+// VideoDecoder finds out and falls back.
+bool IsFormatSupported(const AVCodecParameters* par) {
+    switch (par->format) {
+        case AV_PIX_FMT_YUV420P:
+        case AV_PIX_FMT_YUVJ420P:
+        case AV_PIX_FMT_YUV420P10: return true;
+#ifdef __APPLE__
+        case AV_PIX_FMT_YUV422P:
+        case AV_PIX_FMT_YUVJ422P:
+        case AV_PIX_FMT_YUV444P:
+        case AV_PIX_FMT_YUVJ444P:
+        case AV_PIX_FMT_YUV444P10:
+            return par->codec_id == AV_CODEC_ID_H264 || par->codec_id == AV_CODEC_ID_HEVC;
+        case AV_PIX_FMT_YUV422P10:
+            return par->codec_id == AV_CODEC_ID_H264 || par->codec_id == AV_CODEC_ID_HEVC ||
+                   par->codec_id == AV_CODEC_ID_PRORES;
+        // 4444 without alpha. With it, VideoToolbox returns a packed format we can't draw.
+        case AV_PIX_FMT_YUV444P12: return par->codec_id == AV_CODEC_ID_PRORES;
+#else
+        case AV_PIX_FMT_YUV422P10: return par->codec_id == AV_CODEC_ID_HEVC;
+#endif
+        default: return false;
+    }
 }
 
 void StartLocked() {
@@ -132,16 +161,16 @@ const char* WhyNot(const AVCodecParameters* par) {
         case AV_CODEC_ID_HEVC:
         case AV_CODEC_ID_VP9:
         case AV_CODEC_ID_AV1: break;
+#ifdef __APPLE__
+        case AV_CODEC_ID_PRORES: break;
+        default: return "Hardware decoding only supports H.264, HEVC, VP9, AV1 and ProRes.";
+#else
         default: return "Hardware decoding only supports H.264, HEVC, VP9 and AV1.";
+#endif
     }
-    // GPUs decode 4:2:0 in 8 or 10 bits, and some HEVC in 4:2:2 10-bit (on Windows
-    // with our FFmpeg patch), into surfaces of even size. Where one can't, as with
-    // 10-bit H.264 on most, VideoDecoder finds out and falls back.
-    if (par->format != AV_PIX_FMT_YUV420P && par->format != AV_PIX_FMT_YUVJ420P &&
-        par->format != AV_PIX_FMT_YUV420P10 &&
-        !(par->codec_id == AV_CODEC_ID_HEVC && par->format == AV_PIX_FMT_YUV422P10))
+    if (!IsFormatSupported(par))
         return "Hardware decoding doesn't support this video's pixel format.";
-    if ((par->width | par->height) & 1)
+    if ((par->width | par->height) & 1)  // surfaces are of even size
         return "The GPU can't decode video with an odd width or height.";
 
     if (!HasDecoder(par->codec_id))
@@ -215,8 +244,15 @@ bool CanDrawDirectly(AVFrame* frame) {
         case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
         case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange:
         case kCVPixelFormatType_420YpCbCr10BiPlanarFullRange:
+        case kCVPixelFormatType_422YpCbCr8BiPlanarVideoRange:
+        case kCVPixelFormatType_422YpCbCr8BiPlanarFullRange:
         case kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange:
-        case kCVPixelFormatType_422YpCbCr10BiPlanarFullRange: break;
+        case kCVPixelFormatType_422YpCbCr10BiPlanarFullRange:
+        case kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange:
+        case kCVPixelFormatType_444YpCbCr8BiPlanarFullRange:
+        case kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange:
+        case kCVPixelFormatType_444YpCbCr10BiPlanarFullRange:
+        case kCVPixelFormatType_444YpCbCr16BiPlanarVideoRange: break;
         default: return false;
     }
     // The picture must start at the surface's first pixel.
