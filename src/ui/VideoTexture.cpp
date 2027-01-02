@@ -89,8 +89,14 @@ bool VideoTexture::Import(SDL_GPUDevice* device, const VideoFrame& frame) {
     IOSurfaceRef native =
         CVPixelBufferGetIOSurface(reinterpret_cast<CVPixelBufferRef>(frame.yuvFrame->data[3]));
 #endif
+#ifdef _WIN32
+    const D3D12_RESOURCE_DESC desc = native->GetDesc();  // can be larger than the picture
+    const int texW = static_cast<int>(desc.Width);
+    const int texH = static_cast<int>(desc.Height);
+#else
     const int texW = frame.yuvFrame->width;
     const int texH = frame.yuvFrame->height;
+#endif
     const bool wide = (frame.yuv.bytesPerSample == 2);
     const int count = frame.yuv.planes;  // 2, or 1 for packed
     SDL_GPUTexture* textures[2] = {};

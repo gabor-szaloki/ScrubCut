@@ -1,0 +1,28 @@
+diff --git a/libavcodec/d3d12va_decode.c b/libavcodec/d3d12va_decode.c
+index d6ec0c8..99c2396 100644
+--- a/libavcodec/d3d12va_decode.c
++++ b/libavcodec/d3d12va_decode.c
+@@ -384,8 +384,8 @@ int ff_d3d12va_common_frame_params(AVCodecContext *avctx, AVBufferRef *hw_frames
+     case AV_PIX_FMT_YUV422P10: frames_ctx->sw_format = AV_PIX_FMT_Y210; break;
+     default:                   frames_ctx->sw_format = AV_PIX_FMT_NV12; break;
+     }
+-    frames_ctx->width     = avctx->width;
+-    frames_ctx->height    = avctx->height;
++    frames_ctx->width     = avctx->coded_width;
++    frames_ctx->height    = avctx->coded_height;
+ 
+     return 0;
+ }
+diff --git a/libavutil/hwcontext_d3d12va.c b/libavutil/hwcontext_d3d12va.c
+index 84246a9..6ab7f3b 100644
+--- a/libavutil/hwcontext_d3d12va.c
++++ b/libavutil/hwcontext_d3d12va.c
+@@ -498,7 +498,7 @@ static int d3d12va_transfer_data(AVHWFramesContext *ctx, AVFrame *dst,
+     }
+ 
+     for (int i = 0; i < 4; i++)
+-        linesizes[i] = FFALIGN(frame->width * d3d12va_luma_step(frames_hwctx->format),
++        linesizes[i] = FFALIGN(ctx->width * d3d12va_luma_step(frames_hwctx->format),
+                                D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+ 
+     staging_y_location = (D3D12_TEXTURE_COPY_LOCATION) {

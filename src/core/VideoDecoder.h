@@ -95,10 +95,6 @@ private:
     // Whether FFmpeg's VideoToolbox decoder would show the picture shifted,
     // because it ignores how much is cropped off at the left and top.
     bool LosesCropOffset(const AVCodecContext* ctx);
-    // Whether FFmpeg's D3D12 decoder would write outside its textures. It makes them
-    // as big as the cropped picture, but the GPU decodes all of it, in 16x16 blocks.
-    // NVIDIA's driver then removes the device, and with it all that the app draws.
-    bool CropsTooMuch(const AVCodecContext* ctx);
     // Whether hardware would get the pictures from here on wrong. An H.264 keyframe
     // that isn't an IDR (open GOP) can follow pictures we never decoded. FFmpeg makes
     // placeholders for those, but passes them to D3D12 as the keyframe itself, which

@@ -1,6 +1,6 @@
 # FFmpeg overlay port
 
-The `ffmpeg` port of the pinned vcpkg submodule (8.1.2) with four patches added.
+The `ffmpeg` port of the pinned vcpkg submodule (8.1.2) with five patches added.
 
 ## What differs
 
@@ -8,11 +8,12 @@ The `ffmpeg` port of the pinned vcpkg submodule (8.1.2) with four patches added.
 - `1001-videotoolbox-several-frames-at-once.patch`
 - `1002-d3d12va-hevc-422-10bit.patch`
 - `1003-d3d12va-more-slices.patch`
+- `1004-d3d12va-coded-size.patch`
 - Their lines in the `PATCHES` list of `portfile.cmake`
 
 Nothing else; `diff -r ../../vcpkg/ports/ffmpeg .` shows it. The patches don't depend on
-each other. The first two only change code that's compiled on macOS, the other two
-code that's compiled on Windows. The second one also declares a function in
+each other, except that the last one needs the third to apply. The first two only change
+code that's compiled on macOS, the other three code that's compiled on Windows. The second one also declares a function in
 `libavcodec/videotoolbox.h`, which gets installed on Windows but isn't used.
 
 ## Why
@@ -68,6 +69,16 @@ H.264 and 256 for HEVC, and leaves out the others without reporting an error, so
 the picture stays black until the next keyframe. The patch raises the limit for H.264 to
 4096. Above the limits, decoding now fails, and the app goes on in software.
 
+### 1004: textures of the coded size on Windows
+
+Video is coded in blocks, and what's too much gets cropped off. FFmpeg makes the textures for
+D3D12 only as large as the cropped picture, but the GPU decodes all of it. NVIDIA's driver
+puts up with a few rows missing, as in 1080p (coded as 1088). With more, it removes the
+device, which SDL draws with too. NVIDIA's own encoder makes such files: 4K HEVC with 2176
+rows. The patch uses the coded size, as FFmpeg does for DXVA2 and NVDEC, also for the rows
+when copying a frame to system memory. So a texture can be larger than its `AVFrame`, whose
+`crop_left` and `crop_top` tell where the picture starts.
+
 ## Upgrading FFmpeg
 
 When the vcpkg submodule gets a newer `ffmpeg` port:
@@ -78,7 +89,8 @@ When the vcpkg submodule gets a newer `ffmpeg` port:
    called with `kVTDecodeFrame_EnableAsynchronousDecompression`, FFmpeg may have its own way
    to do what the second one does. If `libavcodec/d3d12va_hevc.c` mentions `RangeExt` or
    `422`, drop the third, and check that frames are still `AV_PIX_FMT_Y210`. The fourth is needed
-   as long as `d3d12va_h264.c` uses `MAX_SLICES` from `h264dec.h`. Without patches, delete
+   as long as `d3d12va_h264.c` uses `MAX_SLICES` from `h264dec.h`, and the fifth as long as
+   `ff_d3d12va_common_frame_params` uses `avctx->width`. Without patches, delete
    this folder.
 2. Otherwise replace everything here except this file and the patches with the new port, and
    add the patches to `PATCHES` again.

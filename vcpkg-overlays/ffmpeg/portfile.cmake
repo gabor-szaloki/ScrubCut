@@ -23,6 +23,7 @@ vcpkg_from_github(
         1001-videotoolbox-several-frames-at-once.patch # ScrubCut, see README.md
         1002-d3d12va-hevc-422-10bit.patch # ScrubCut, see README.md
         1003-d3d12va-more-slices.patch # ScrubCut, see README.md
+        1004-d3d12va-coded-size.patch # ScrubCut, see README.md
 )
 
 if(SOURCE_PATH MATCHES " ")

@@ -10,9 +10,6 @@ extern "C" {
 #include <libavutil/intreadwrite.h>
 }
 
-static constexpr const char* kCropReason =
-    "This video is cropped in a way that hardware decoding gets wrong.";
-
 VideoDecoder::~VideoDecoder() {
     Close();
 }
@@ -96,6 +93,8 @@ bool VideoDecoder::OpenCodec(bool hardware) {
         return false;
     }
 
+    // Else software decoding leaves some of what's cropped off at the left.
+    m_codecCtx->flags |= AV_CODEC_FLAG_UNALIGNED;
     m_codecCtx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
     if (hardware) {
         m_codecCtx->hw_device_ctx = HWDecode::RefDevice();
@@ -142,8 +141,7 @@ void VideoDecoder::Close() {
 AVPixelFormat VideoDecoder::ChooseFormat(AVCodecContext* ctx, const AVPixelFormat* formats) {
     auto* self = static_cast<VideoDecoder*>(ctx->opaque);
     for (const AVPixelFormat* f = formats; *f != AV_PIX_FMT_NONE; ++f)
-        if (*f == HWDecode::PixelFormat() && !self->CropsTooMuch(ctx) &&
-            !self->LosesCropOffset(ctx))
+        if (*f == HWDecode::PixelFormat() && !self->LosesCropOffset(ctx))
             return *f;
     // Not offered, offered and failed, or known to go wrong. The codec could go
     // on in software, but single-threaded (and AV1 not at all), so stop it and
@@ -151,19 +149,6 @@ AVPixelFormat VideoDecoder::ChooseFormat(AVCodecContext* ctx, const AVPixelForma
     self->SetFallbackReason("The GPU can't decode this video's format.");
     self->m_formatRejected = true;
     return AV_PIX_FMT_NONE;
-}
-
-bool VideoDecoder::CropsTooMuch(const AVCodecContext* ctx) {
-#ifdef _WIN32
-    if (ctx->coded_width <= FFALIGN(ctx->width, 16) &&
-        ctx->coded_height <= FFALIGN(ctx->height, 16))
-        return false;
-    SetFallbackReason(kCropReason);
-    return true;
-#else
-    (void)ctx;
-    return false;
-#endif
 }
 
 bool VideoDecoder::LosesCropOffset(const AVCodecContext* ctx) {
@@ -187,13 +172,13 @@ bool VideoDecoder::LosesCropOffset(const AVCodecContext* ctx) {
             avcodec_send_packet(sw, nullptr) >= 0 && avcodec_receive_frame(sw, frame) >= 0)
             offset = frame->crop_left || frame->crop_top;
     }
-    if (offset) SetFallbackReason(kCropReason);
+    if (offset) SetFallbackReason("This video is cropped in a way that hardware decoding gets wrong.");
     av_frame_free(&frame);
     avcodec_free_context(&sw);
     return offset;
 #else
     (void)ctx;
-    return false;  // D3D12 frames do tell, see ReceiveFromCodec
+    return false;  // D3D12 frames do tell
 #endif
 }
 
@@ -371,12 +356,9 @@ int VideoDecoder::ReceiveFromCodec(AVFrame* frame) {
         return 0;
     }
 #ifdef _WIN32
-    // Things FFmpeg's D3D12 decoder gets wrong: it ignores film grain, and makes
-    // surfaces too small for pictures that are cropped at the left or top.
-    const bool cropped = frame->crop_left || frame->crop_top;
-    if (m_hardware && (cropped || av_frame_get_side_data(frame, AV_FRAME_DATA_FILM_GRAIN_PARAMS))) {
-        SetFallbackReason(cropped ? kCropReason
-                                  : "This video has film grain, which hardware decoding leaves out.");
+    // FFmpeg's D3D12 decoder ignores film grain.
+    if (m_hardware && av_frame_get_side_data(frame, AV_FRAME_DATA_FILM_GRAIN_PARAMS)) {
+        SetFallbackReason("This video has film grain, which hardware decoding leaves out.");
         av_frame_unref(frame);
         return AVERROR_PATCHWELCOME;
     }
@@ -539,7 +521,6 @@ bool VideoDecoder::WaitDecoded(AVFrame* frame) {
 }
 
 void VideoDecoder::ApplyContainerCrop(AVFrame* frame) {
-    if (!(m_cropTop | m_cropBottom | m_cropLeft | m_cropRight)) return;
     frame->crop_top    += m_cropTop;
     frame->crop_bottom += m_cropBottom;
     frame->crop_left   += m_cropLeft;
@@ -547,6 +528,7 @@ void VideoDecoder::ApplyContainerCrop(AVFrame* frame) {
     // Frames on the GPU keep their size, and the video pass leaves out the rest. For
     // others, FFmpeg would crop less at the left to keep the planes aligned.
     if (frame->hw_frames_ctx) return;
+    if (!(frame->crop_top | frame->crop_bottom | frame->crop_left | frame->crop_right)) return;
     // Packed frames can only start at every other pixel, so be one off.
     if (frame->format == AV_PIX_FMT_Y210 && (frame->crop_left & 1)) {
         frame->crop_left--;
